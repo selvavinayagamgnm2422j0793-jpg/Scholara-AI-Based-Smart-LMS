@@ -12,7 +12,7 @@ import {
   handleSignedUpload,
   handleStorageStatus,
   handleVerifyObject,
-} from './api/_lib/storageHandlers';
+} from './api/_lib/storageHandlers.js';
 
 dotenv.config();
 

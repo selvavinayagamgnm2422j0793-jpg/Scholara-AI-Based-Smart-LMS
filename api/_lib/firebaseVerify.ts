@@ -1,9 +1,11 @@
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 
 const BOOTSTRAPPED_ADMIN_EMAIL = 'selvavinayagam603@gmail.com';
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 interface PublicFirebaseConfig {
   projectId: string;
@@ -17,6 +19,7 @@ function loadFirebaseConfig(): PublicFirebaseConfig {
     const candidates = [
       path.resolve(process.cwd(), 'firebase-applet-config.json'),
       path.resolve(process.cwd(), '..', 'firebase-applet-config.json'),
+      path.resolve(MODULE_DIR, '..', '..', 'firebase-applet-config.json'),
     ];
     for (const candidate of candidates) {
       if (fs.existsSync(candidate)) {
@@ -48,10 +51,16 @@ function loadFirebaseConfig(): PublicFirebaseConfig {
   return { projectId, databaseId };
 }
 
+function createConfigError(message: string): Error {
+  const err = new Error(message);
+  (err as { statusCode?: number }).statusCode = 503;
+  return err;
+}
+
 function getAdminApp(): App {
   const { projectId } = loadFirebaseConfig();
   if (!projectId) {
-    throw new Error('Firebase projectId is not configured on the server.');
+    throw createConfigError('Firebase projectId is not configured on the server.');
   }
   if (getApps().length > 0) {
     return getApp();
@@ -147,7 +156,7 @@ export async function getFirestoreDocAsUser(
 ): Promise<Record<string, unknown> | null> {
   const { projectId, databaseId } = loadFirebaseConfig();
   if (!projectId) {
-    throw new Error('Firebase projectId is not configured on the server.');
+    throw createConfigError('Firebase projectId is not configured on the server.');
   }
   const cleanPath = docPath.replace(/^\/+/, '');
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/${cleanPath.split('/').map(encodeURIComponent).join('/')}`;
@@ -180,7 +189,7 @@ export async function queryFirestoreEqAsUser(
 ): Promise<Array<Record<string, unknown>>> {
   const { projectId, databaseId } = loadFirebaseConfig();
   if (!projectId) {
-    throw new Error('Firebase projectId is not configured on the server.');
+    throw createConfigError('Firebase projectId is not configured on the server.');
   }
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents:runQuery`;
   const res = await fetch(url, {

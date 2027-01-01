@@ -1,26 +1,26 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
   getFirestoreDocAsUser,
   queryFirestoreEqAsUser,
   verifyBearerFirebaseToken,
   type VerifiedCaller,
-} from './firebaseVerify';
+} from './firebaseVerify.js';
+import { redactSecrets } from './http.js';
+import {
+  handleStorageStatus,
+  type HandlerResult,
+} from './supabaseConfig.js';
 import {
   BUCKET_LIMITS_BYTES,
   LOGICAL_BUCKETS,
   getAllowedMimeTypesForBucket,
   getResolvedBuckets,
   getSupabaseAdminClient,
-  getSupabaseConfigStatus,
   resolveBucketMapping,
-  type LogicalBucket,
-} from './supabaseServer';
+} from './supabaseServer.js';
 
-export interface HandlerResult {
-  status: number;
-  body: Record<string, unknown>;
-}
+export { handleStorageStatus, type HandlerResult };
 
 const safeIdRegex = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -48,14 +48,6 @@ function isSafeObjectPath(objectPath: string): boolean {
 function sanitizeDownloadName(name?: string): string | undefined {
   if (!name) return undefined;
   return sanitizeObjectName(name);
-}
-
-function redactSecrets(raw: string): string {
-  return raw
-    .replace(/sb_secret_[A-Za-z0-9_-]+/g, '[redacted]')
-    .replace(/sb_publishable_[A-Za-z0-9_-]+/g, '[redacted]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
-    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted]');
 }
 
 function classifySupabaseError(err: unknown, fallback: string, bucketName?: string): HandlerResult {
@@ -210,27 +202,6 @@ const deleteObjectSchema = z.object({
   bucket: bucketStringSchema,
   objectPath: z.string().min(3).max(500),
 });
-
-export function handleStorageStatus(): HandlerResult {
-  const cfg = getSupabaseConfigStatus();
-  return {
-    status: 200,
-    body: {
-      provider: 'supabase',
-      configured: cfg.configured,
-      missing: cfg.missing,
-      invalidBuckets: cfg.invalidBuckets,
-      buckets: [...LOGICAL_BUCKETS],
-      bucketNames: cfg.bucketMap,
-      limitsMb: {
-        'course-materials': 25,
-        'assignment-submissions': 15,
-        certificates: 10,
-        'profile-images': 5,
-      },
-    },
-  };
-}
 
 /**
  * Authenticated Admin/Staff check verifying that configured private buckets exist

@@ -1,16 +1,18 @@
-import type { IncomingMessage, ServerResponse } from 'http';
-import { handleBucketHealth } from '../_lib/storageHandlers';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { logApiError, sendJson } from '../_lib/http.js';
+import { handleBucketHealth } from '../_lib/storageHandlers.js';
 
-export default async function handler(req: IncomingMessage, res: ServerResponse) {
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
+export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.method !== 'POST') {
-    res.statusCode = 405;
-    res.end(JSON.stringify({ error: 'Method not allowed.' }));
+    sendJson(res, 405, { error: 'Method not allowed.' });
     return;
   }
-  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
-  const result = await handleBucketHealth(authHeader);
-  res.statusCode = result.status;
-  res.end(JSON.stringify(result.body));
+  try {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const result = await handleBucketHealth(authHeader);
+    sendJson(res, result.status, result.body);
+  } catch (err) {
+    logApiError('POST /api/storage/health', err);
+    sendJson(res, 500, { error: 'Failed to check Supabase bucket health.' });
+  }
 }

@@ -1,20 +1,23 @@
-import type { IncomingMessage, ServerResponse } from 'http';
-import { handleDeleteObject } from '../_lib/storageHandlers';
+import type { ServerResponse } from 'node:http';
+import { logApiError, readJsonBody, sendJson, type VercelLikeRequest } from '../_lib/http.js';
+import { handleDeleteObject } from '../_lib/storageHandlers.js';
 
-interface VercelReq extends IncomingMessage {
-  body?: unknown;
-}
-
-export default async function handler(req: VercelReq, res: ServerResponse) {
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
+export default async function handler(req: VercelLikeRequest, res: ServerResponse): Promise<void> {
   if (req.method !== 'POST') {
-    res.statusCode = 405;
-    res.end(JSON.stringify({ error: 'Method not allowed.' }));
+    sendJson(res, 405, { error: 'Method not allowed.' });
     return;
   }
-  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
-  const result = await handleDeleteObject(authHeader, req.body);
-  res.statusCode = result.status;
-  res.end(JSON.stringify(result.body));
+  try {
+    const parsedBody = await readJsonBody(req);
+    if (!parsedBody.ok) {
+      sendJson(res, parsedBody.status, { error: parsedBody.error });
+      return;
+    }
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const result = await handleDeleteObject(authHeader, parsedBody.data);
+    sendJson(res, result.status, result.body);
+  } catch (err) {
+    logApiError('POST /api/storage/delete', err);
+    sendJson(res, 500, { error: 'Failed to delete object.' });
+  }
 }

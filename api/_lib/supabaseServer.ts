@@ -1,48 +1,21 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  BUCKET_LIMITS_BYTES,
+  LOGICAL_BUCKETS,
+  getResolvedBuckets,
+  getSupabaseConfigStatus,
+  resolveBucketMapping,
+  type LogicalBucket,
+} from './supabaseConfig.js';
 
-export const LOGICAL_BUCKETS = [
-  'course-materials',
-  'assignment-submissions',
-  'certificates',
-  'profile-images',
-] as const;
-
-export type LogicalBucket = (typeof LOGICAL_BUCKETS)[number];
-
-export const BUCKET_LIMITS_BYTES: Record<LogicalBucket, number> = {
-  'course-materials': 25 * 1024 * 1024, // 25 MB
-  'assignment-submissions': 15 * 1024 * 1024, // 15 MB
-  certificates: 10 * 1024 * 1024, // 10 MB
-  'profile-images': 5 * 1024 * 1024, // 5 MB
+export {
+  BUCKET_LIMITS_BYTES,
+  LOGICAL_BUCKETS,
+  getResolvedBuckets,
+  getSupabaseConfigStatus,
+  resolveBucketMapping,
+  type LogicalBucket,
 };
-
-const safeBucketNameRegex = /^[a-z0-9][a-z0-9._-]{1,62}$/;
-
-function cleanBucketEnv(raw: string | undefined, fallback: LogicalBucket): string {
-  const value = (raw || '').trim();
-  if (!value) return fallback;
-  return safeBucketNameRegex.test(value) ? value : fallback;
-}
-
-export function getResolvedBuckets(): Record<LogicalBucket, string> {
-  return {
-    'course-materials': cleanBucketEnv(process.env.SUPABASE_MATERIALS_BUCKET, 'course-materials'),
-    'assignment-submissions': cleanBucketEnv(process.env.SUPABASE_ASSIGNMENTS_BUCKET, 'assignment-submissions'),
-    certificates: 'certificates',
-    'profile-images': 'profile-images',
-  };
-}
-
-export function resolveBucketMapping(requestedBucket: string): { logical: LogicalBucket; actual: string } | null {
-  const trimmed = requestedBucket.trim();
-  const map = getResolvedBuckets();
-  for (const logical of LOGICAL_BUCKETS) {
-    if (trimmed === logical || trimmed === map[logical]) {
-      return { logical, actual: map[logical] };
-    }
-  }
-  return null;
-}
 
 export const EDUCATIONAL_MIME_TYPES = new Set([
   'application/pdf',
@@ -91,36 +64,6 @@ export function getAllowedMimeTypesForBucket(logical: LogicalBucket): Set<string
   return EDUCATIONAL_MIME_TYPES;
 }
 
-export function getSupabaseConfigStatus(): {
-  configured: boolean;
-  missing: string[];
-  invalidBuckets: string[];
-  bucketMap: Record<LogicalBucket, string>;
-} {
-  const missing: string[] = [];
-  const invalidBuckets: string[] = [];
-  const supabaseUrl = (process.env.SUPABASE_URL || '').trim();
-  const secretKey = (process.env.SUPABASE_SECRET_KEY || '').trim();
-  if (!supabaseUrl) missing.push('SUPABASE_URL');
-  if (!secretKey) missing.push('SUPABASE_SECRET_KEY');
-
-  const rawMaterials = (process.env.SUPABASE_MATERIALS_BUCKET || '').trim();
-  const rawAssignments = (process.env.SUPABASE_ASSIGNMENTS_BUCKET || '').trim();
-  if (rawMaterials && !safeBucketNameRegex.test(rawMaterials)) {
-    invalidBuckets.push('SUPABASE_MATERIALS_BUCKET');
-  }
-  if (rawAssignments && !safeBucketNameRegex.test(rawAssignments)) {
-    invalidBuckets.push('SUPABASE_ASSIGNMENTS_BUCKET');
-  }
-
-  return {
-    configured: missing.length === 0 && invalidBuckets.length === 0,
-    missing,
-    invalidBuckets,
-    bucketMap: getResolvedBuckets(),
-  };
-}
-
 let cachedClient: SupabaseClient | null = null;
 let cachedSignature = '';
 
@@ -140,21 +83,23 @@ export function getSupabaseAdminClient(): SupabaseClient {
     (err as { statusCode?: number }).statusCode = 503;
     throw err;
   }
-
-  const supabaseUrl = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
-  const secretKey = process.env.SUPABASE_SECRET_KEY!.trim();
-  try {
-    const parsed = new URL(supabaseUrl);
-    if (parsed.protocol !== 'https:') {
-      throw new Error('SUPABASE_URL must use https://');
-    }
-  } catch {
+  if (status.invalidConfig.includes('SUPABASE_URL')) {
     const err = new Error('SUPABASE_URL is invalid. Expected an https:// Supabase project URL.');
     (err as { statusCode?: number }).statusCode = 503;
     throw err;
   }
+  if (status.invalidConfig.includes('SUPABASE_SECRET_KEY')) {
+    const err = new Error(
+      'SUPABASE_SECRET_KEY must be a server-side Supabase secret key, not a publishable key.'
+    );
+    (err as { statusCode?: number }).statusCode = 503;
+    throw err;
+  }
 
-  const sig = `${supabaseUrl}:${secretKey.length}`;
+  const supabaseUrl = process.env.SUPABASE_URL!.trim().replace(/\/+$/, '');
+  const secretKey = process.env.SUPABASE_SECRET_KEY!.trim();
+
+  const sig = `${supabaseUrl}:${secretKey.length}:${secretKey.slice(-6)}`;
   if (cachedClient && cachedSignature === sig) {
     return cachedClient;
   }
