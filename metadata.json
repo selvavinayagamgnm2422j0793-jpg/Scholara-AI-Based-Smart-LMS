@@ -1,0 +1,6 @@
+{
+  "name": "Scholara — AI-Based Smart LMS",
+  "description": "Production-ready AI-Based Smart Learning Management System for colleges and educational institutions with role-based Admin, Faculty, and Student portals powered by Firebase and Google Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

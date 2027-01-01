@@ -1,0 +1,30 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isValidSize(maxMb) {
+      return request.resource.size <= maxMb * 1024 * 1024;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    match /materials/{facultyId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == facultyId && isValidSize(25);
+    }
+
+    match /submissions/{studentId}/{assignmentId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == studentId && isValidSize(15);
+    }
+
+    match /certificates/{studentId}/{fileName} {
+      allow read: if isSignedIn() && request.auth.uid == studentId;
+      allow write: if false;
+    }
+  }
+}
