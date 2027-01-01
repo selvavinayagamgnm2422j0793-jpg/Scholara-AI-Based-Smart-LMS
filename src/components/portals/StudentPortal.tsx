@@ -20,6 +20,7 @@ import {
   Calendar,
   CheckSquare,
   Compass,
+  Download,
   ExternalLink,
   FileText,
   GraduationCap,
@@ -42,6 +43,14 @@ import {
 } from 'recharts';
 import { toast } from 'sonner';
 import { db, storage } from '../../lib/firebase';
+import {
+  MAX_SUBMISSION_FILE_BYTES,
+  buildDownloadUrl,
+  formatFileSize,
+  parseStorageError,
+  sanitizeStorageFileName,
+  validateMaterialFile,
+} from '../../lib/storageUpload';
 import { useAuth } from '../../context/AuthContext';
 import { DashboardShell, type NavGroup } from '../layout/DashboardShell';
 import {
@@ -52,6 +61,7 @@ import {
   Label,
   Modal,
   SectionHeader,
+  Select,
   StatTile,
   StatusText,
   Textarea,
@@ -143,6 +153,7 @@ export function StudentPortal() {
   const [subContent, setSubContent] = useState('');
   const [subFile, setSubFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [matSubjectFilter, setMatSubjectFilter] = useState('');
 
   // Exam runner state
   const [activeExam, setActiveExam] = useState<Examination | null>(null);
@@ -218,9 +229,19 @@ export function StudentPortal() {
     ]);
 
     const enrolledCourseIds = new Set(enr.map((e) => e.courseId));
+    const enrolledSubjects = enrolledCourseIds.size ? sub.filter((s) => enrolledCourseIds.has(s.courseId)) : sub;
+    const enrolledSubjectIds = new Set(enrolledSubjects.map((s) => s.id));
     setEnrollments(enr);
-    setSubjects(enrolledCourseIds.size ? sub.filter((s) => enrolledCourseIds.has(s.courseId)) : sub);
-    setMaterials(enrolledCourseIds.size ? mat.filter((m) => !m.courseId || enrolledCourseIds.has(m.courseId)) : mat);
+    setSubjects(enrolledSubjects);
+    setMaterials(
+      enrolledCourseIds.size
+        ? mat.filter(
+            (m) =>
+              (!m.status || m.status === 'published') &&
+              (enrolledSubjectIds.has(m.subjectId) || (m.courseId ? enrolledCourseIds.has(m.courseId) : false))
+          )
+        : mat.filter((m) => !m.status || m.status === 'published')
+    );
     setAttendance(att);
     setAssignments(enrolledCourseIds.size ? asg.filter((a) => !a.courseId || enrolledCourseIds.has(a.courseId)) : asg);
     setSubmissions(subs);
@@ -275,10 +296,17 @@ export function StudentPortal() {
       let fileUrl = '';
       let fileName = '';
       if (subFile) {
-        const ref = storageRef(storage, `submissions/${uid}/${submitAsg.id}/${Date.now()}_${subFile.name}`);
-        await uploadBytes(ref, subFile);
+        const validation = validateMaterialFile(subFile, MAX_SUBMISSION_FILE_BYTES);
+        if (!validation.ok) {
+          toast.error(validation.error || 'Invalid attachment.');
+          setSubmitting(false);
+          return;
+        }
+        const safeName = sanitizeStorageFileName(subFile.name);
+        const ref = storageRef(storage, `submissions/${uid}/${submitAsg.id}/${Date.now()}_${safeName}`);
+        await uploadBytes(ref, subFile, { contentType: validation.contentType });
         fileUrl = await getDownloadURL(ref);
-        fileName = subFile.name;
+        fileName = subFile.name.slice(0, 200);
       }
       const isLate = submitAsg.dueDate ? new Date().toISOString().slice(0, 10) > submitAsg.dueDate : false;
       await addDoc(collection(db, 'submissions'), {
@@ -302,8 +330,13 @@ export function StudentPortal() {
       setSubContent('');
       setSubFile(null);
       await loadAll();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Unable to submit assignment.');
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code.startsWith('storage/')) {
+        toast.error(parseStorageError(err).userMessage);
+      } else {
+        toast.error(err instanceof Error ? err.message : 'Unable to submit assignment.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -472,30 +505,86 @@ export function StudentPortal() {
           </div>
         );
 
-      case 'materials':
+      case 'materials': {
+        const filteredMaterials = matSubjectFilter
+          ? materials.filter((m) => m.subjectId === matSubjectFilter)
+          : materials;
         return (
           <div className="space-y-6">
-            <SectionHeader title="Study Materials" subtitle="Lecture notes, slides, images, and recorded resources." />
-            {materials.length === 0 ? (
-              <EmptyState title="No materials uploaded yet" description="Faculty resources will appear here once published." />
+            <SectionHeader
+              title="Study Materials"
+              subtitle="Lecture notes, presentations, spreadsheets, and verified resources for your enrolled subjects."
+              action={
+                subjects.length > 0 ? (
+                  <Select
+                    value={matSubjectFilter}
+                    onChange={(e) => setMatSubjectFilter(e.target.value)}
+                    className="h-9 w-48 text-xs"
+                  >
+                    <option value="">All enrolled subjects</option>
+                    {subjects.map((s) => (
+                      <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
+                    ))}
+                  </Select>
+                ) : undefined
+              }
+            />
+            {filteredMaterials.length === 0 ? (
+              <EmptyState title="No materials published yet" description="Resources published by your Staff for enrolled subjects will appear here." />
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {materials.map((m) => (
-                  <Card key={m.id} className="p-5 flex flex-col justify-between">
+                {filteredMaterials.map((m) => (
+                  <Card key={m.id} className="p-5 flex flex-col justify-between gap-4">
                     <div>
-                      <p className="text-xs font-medium text-violet-600 dark:text-violet-400 uppercase">{m.fileType} · {m.subjectName}</p>
-                      <h3 className="mt-1 font-display text-sm font-semibold">{m.title}</h3>
-                      {m.description && <p className="mt-1 text-xs text-slate-500">{m.description}</p>}
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-violet-600 dark:text-violet-400 uppercase tracking-wide">
+                          {m.fileType} · {m.subjectName || 'Subject'}
+                        </p>
+                        {m.fileSizeBytes ? (
+                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {formatFileSize(m.fileSizeBytes)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <h3 className="mt-1.5 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {m.title}
+                      </h3>
+                      {m.description && (
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                          {m.description}
+                        </p>
+                      )}
+                      <p className="mt-2 text-[11px] text-slate-400">
+                        {m.facultyName ? `${m.facultyName} · ` : ''}
+                        {formatShortDate(m.updatedAt || m.createdAt)}
+                      </p>
                     </div>
-                    <a href={safeUrl(m.fileUrl)} target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
-                      Access / Download <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
+                    <div className="flex items-center gap-4 border-t border-slate-100 pt-3 dark:border-slate-800">
+                      <a
+                        href={buildDownloadUrl(m.fileUrl)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      >
+                        View <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                      <a
+                        href={buildDownloadUrl(m.fileUrl)}
+                        download={m.fileName || undefined}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-indigo-600 dark:text-slate-300 dark:hover:text-indigo-400"
+                      >
+                        <Download className="h-3.5 w-3.5" /> Download
+                      </a>
+                    </div>
                   </Card>
                 ))}
               </div>
             )}
           </div>
         );
+      }
 
       case 'attendance':
         return (

@@ -141,15 +141,20 @@ export interface StudyMaterial {
   id: string;
   title: string;
   description?: string;
-  fileType: 'pdf' | 'doc' | 'ppt' | 'image' | 'video' | 'link';
+  fileType: 'pdf' | 'doc' | 'ppt' | 'txt' | 'spreadsheet' | 'image' | 'video' | 'audio' | 'archive' | 'link';
   fileUrl: string;
   fileName?: string;
+  storagePath?: string;
+  fileSizeBytes?: number;
+  mimeType?: string;
+  status?: 'published' | 'draft';
   subjectId: string;
   subjectName?: string;
   courseId?: string;
   facultyId: string;
   facultyName?: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface Assignment {

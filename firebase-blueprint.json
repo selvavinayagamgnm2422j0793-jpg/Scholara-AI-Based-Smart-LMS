@@ -183,15 +183,20 @@
       "properties": {
         "title": { "type": "string", "minLength": 2, "maxLength": 160 },
         "description": { "type": "string", "maxLength": 600 },
-        "fileType": { "type": "string", "enum": ["pdf", "doc", "ppt", "image", "video", "link"] },
-        "fileUrl": { "type": "string", "maxLength": 1000 },
+        "fileType": { "type": "string", "enum": ["pdf", "doc", "ppt", "txt", "spreadsheet", "image", "video", "audio", "archive", "link"] },
+        "fileUrl": { "type": "string", "maxLength": 1200 },
         "fileName": { "type": "string", "maxLength": 200 },
+        "storagePath": { "type": "string", "maxLength": 500 },
+        "fileSizeBytes": { "type": "number" },
+        "mimeType": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["published", "draft"] },
         "subjectId": { "type": "string", "maxLength": 128 },
         "subjectName": { "type": "string", "maxLength": 140 },
         "courseId": { "type": "string", "maxLength": 128 },
         "facultyId": { "type": "string", "maxLength": 128 },
         "facultyName": { "type": "string", "maxLength": 120 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "fileType", "fileUrl", "subjectId", "facultyId", "createdAt"]
     },

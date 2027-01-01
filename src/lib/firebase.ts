@@ -4,11 +4,31 @@ import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+function cleanBucketName(raw?: string): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^gs:\/\//, '').replace(/\/+$/, '');
+}
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const env = import.meta.env;
+const resolvedBucket = cleanBucketName(env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket);
+const resolvedDatabaseId = (env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || firebaseConfig.firestoreDatabaseId || '').trim();
+
+const resolvedConfig = {
+  apiKey: (env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey || '').trim(),
+  authDomain: (env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain || '').trim(),
+  projectId: (env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId || '').trim(),
+  storageBucket: resolvedBucket,
+  messagingSenderId: (env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId || '').trim(),
+  appId: (env.VITE_FIREBASE_APP_ID || firebaseConfig.appId || '').trim(),
+};
+
+const app = initializeApp(resolvedConfig);
+
+export const db = getFirestore(app, resolvedDatabaseId);
 export const auth = getAuth(app);
-export const storage = getStorage(app);
+export const storage = resolvedBucket
+  ? getStorage(app, `gs://${resolvedBucket}`)
+  : getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -77,5 +97,6 @@ export async function testConnection(): Promise<void> {
 void testConnection();
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'selvavinayagam603@gmail.com';
-export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
-export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
+export const FIREBASE_PROJECT_ID = resolvedConfig.projectId;
+export const FIRESTORE_DATABASE_ID = resolvedDatabaseId;
+export const FIREBASE_STORAGE_BUCKET = resolvedBucket;

@@ -249,18 +249,29 @@ service cloud.firestore {
 
     function isValidMaterial(data) {
       return data.keys().hasAll(['title', 'fileType', 'fileUrl', 'subjectId', 'facultyId', 'createdAt'])
-        && data.keys().hasOnly(['title', 'description', 'fileType', 'fileUrl', 'fileName', 'subjectId', 'subjectName', 'courseId', 'facultyId', 'facultyName', 'createdAt'])
+        && data.keys().hasOnly([
+          'title', 'description', 'fileType', 'fileUrl', 'fileName',
+          'storagePath', 'fileSizeBytes', 'mimeType', 'status',
+          'subjectId', 'subjectName', 'courseId', 'facultyId', 'facultyName',
+          'createdAt', 'updatedAt'
+        ])
         && isStr(data.title, 2, 160)
         && isOptStr(data, 'description', 600)
-        && data.fileType in ['pdf', 'doc', 'ppt', 'image', 'video', 'link']
-        && isStr(data.fileUrl, 4, 1000)
+        && data.fileType in ['pdf', 'doc', 'ppt', 'txt', 'spreadsheet', 'image', 'video', 'audio', 'archive', 'link']
+        && isStr(data.fileUrl, 8, 1200)
+        && data.fileUrl.matches('^https://.*')
         && isOptStr(data, 'fileName', 200)
+        && isOptStr(data, 'storagePath', 500)
+        && isOptNum(data, 'fileSizeBytes', 1, 26214400)
+        && isOptStr(data, 'mimeType', 160)
+        && (!( 'status' in data ) || data.status in ['published', 'draft'])
         && isStr(data.subjectId, 1, 128)
         && isOptStr(data, 'subjectName', 140)
         && isOptStr(data, 'courseId', 128)
         && isStr(data.facultyId, 1, 128)
         && isOptStr(data, 'facultyName', 120)
-        && data.createdAt is timestamp;
+        && data.createdAt is timestamp
+        && (!( 'updatedAt' in data ) || data.updatedAt is timestamp);
     }
 
     function isValidAssignment(data) {

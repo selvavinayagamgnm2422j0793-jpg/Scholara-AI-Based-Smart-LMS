@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback, type FormEvent } from 'react';
+import { useState, useEffect, useCallback, useRef, type FormEvent } from 'react';
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDocs,
   limit,
   query,
@@ -11,14 +12,16 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
+import type { UploadTask } from 'firebase/storage';
 import { QRCodeSVG } from 'qrcode.react';
 import {
+  AlertTriangle,
   BarChart3,
   BookOpen,
   Calendar,
   CheckSquare,
   ClipboardList,
+  Download,
   ExternalLink,
   FilePlus2,
   FileText,
@@ -27,9 +30,12 @@ import {
   LayoutDashboard,
   Megaphone,
   MessageSquare,
+  Pencil,
   Plus,
   QrCode,
   Sparkles,
+  Trash2,
+  Upload,
   UserCog,
   Users,
   Video,
@@ -45,8 +51,21 @@ import {
   Tooltip,
 } from 'recharts';
 import { toast } from 'sonner';
-import { db, storage } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { callAiEndpoint } from '../../lib/api';
+import {
+  MATERIAL_ACCEPT_ATTRIBUTE,
+  MAX_MATERIAL_FILE_BYTES,
+  buildDownloadUrl,
+  deleteMaterialStorageObject,
+  formatFileSize,
+  isValidHttpsUrl,
+  parseStorageError,
+  probeStorageAvailability,
+  startMaterialUploadResumable,
+  validateMaterialFile,
+  type StorageProbeResult,
+} from '../../lib/storageUpload';
 import { useAuth } from '../../context/AuthContext';
 import { DashboardShell, type NavGroup } from '../layout/DashboardShell';
 import {
@@ -140,8 +159,24 @@ export function FacultyPortal() {
 
   // Modals & forms
   const [matOpen, setMatOpen] = useState(false);
-  const [matForm, setMatForm] = useState({ title: '', description: '', subjectId: '', fileType: 'pdf' as StudyMaterial['fileType'], fileUrl: '' });
+  const [editingMat, setEditingMat] = useState<StudyMaterial | null>(null);
+  const [matForm, setMatForm] = useState({
+    title: '',
+    description: '',
+    subjectId: '',
+    fileType: 'pdf' as StudyMaterial['fileType'],
+    fileUrl: '',
+    sourceMode: 'file' as 'file' | 'link',
+  });
   const [matFile, setMatFile] = useState<File | null>(null);
+  const [matUploading, setMatUploading] = useState(false);
+  const [matProgress, setMatProgress] = useState<{ pct: number; transferred: number; total: number } | null>(null);
+  const [matError, setMatError] = useState<string | null>(null);
+  const [matDeletingId, setMatDeletingId] = useState<string | null>(null);
+  const [matSubjectFilter, setMatSubjectFilter] = useState('');
+  const [storageProbe, setStorageProbe] = useState<StorageProbeResult | null>(null);
+  const uploadTaskRef = useRef<UploadTask | null>(null);
+  const matSubmitLockRef = useRef(false);
 
   const [qrOpen, setQrOpen] = useState(false);
   const [attForm, setAttForm] = useState({ subjectId: '', studentId: '', date: todayIso(), status: 'present' as AttendanceRecord['status'], correctionNote: '' });
@@ -184,8 +219,16 @@ export function FacultyPortal() {
 
     const [subAll, enrAll, matAll, att, asg, subs, ex, qb, res, ttAll, lvAll, annAll] = await Promise.all([
       safe(async () => {
-        const snap = await getDocs(query(collection(db, 'subjects'), where('facultyId', '==', uid), limit(60)));
-        return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Subject, 'id'>) }));
+        const byFacultySnap = await getDocs(query(collection(db, 'subjects'), where('facultyId', '==', uid), limit(60)));
+        const map = new Map<string, Subject>();
+        byFacultySnap.docs.forEach((d) => map.set(d.id, { id: d.id, ...(d.data() as Omit<Subject, 'id'>) }));
+        // Also include subjects assigned via profile.assignedSubjects (set during Admin Staff Management)
+        const extraIds = (profile?.assignedSubjects || []).filter((id) => id && !map.has(id)).slice(0, 30);
+        if (extraIds.length > 0) {
+          const extraSnap = await getDocs(query(collection(db, 'subjects'), where(documentId(), 'in', extraIds)));
+          extraSnap.docs.forEach((d) => map.set(d.id, { id: d.id, ...(d.data() as Omit<Subject, 'id'>) }));
+        }
+        return Array.from(map.values());
       }),
       safe(async () => {
         const snap = await getDocs(query(collection(db, 'enrollments'), limit(150)));
@@ -245,11 +288,21 @@ export function FacultyPortal() {
     setTimetable(ttAll);
     setLiveClasses(lvAll);
     setAnnouncements(annAll);
-  }, [uid]);
+  }, [uid, profile?.assignedSubjects]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    let activeFlag = true;
+    void probeStorageAvailability().then((result) => {
+      if (activeFlag) setStorageProbe(result);
+    });
+    return () => {
+      activeFlag = false;
+    };
+  }, []);
 
   // Only show students enrolled in faculty's assigned courses
   const myCourseIds = new Set(subjects.map((s) => s.courseId));
@@ -278,44 +331,295 @@ export function FacultyPortal() {
     return { name: s.code, average: avg };
   });
 
-  // Upload material
-  const handleAddMaterial = async (e: FormEvent) => {
+  const resetMaterialModal = () => {
+    if (uploadTaskRef.current) {
+      uploadTaskRef.current.cancel();
+      uploadTaskRef.current = null;
+    }
+    setEditingMat(null);
+    setMatForm({
+      title: '',
+      description: '',
+      subjectId: subjects[0]?.id || '',
+      fileType: storageProbe?.available === false ? 'link' : 'pdf',
+      fileUrl: '',
+      sourceMode: storageProbe?.available === false ? 'link' : 'file',
+    });
+    setMatFile(null);
+    setMatError(null);
+    setMatProgress(null);
+    setMatUploading(false);
+    matSubmitLockRef.current = false;
+  };
+
+  const openNewMaterialModal = () => {
+    resetMaterialModal();
+    setMatOpen(true);
+  };
+
+  const openEditMaterialModal = (m: StudyMaterial) => {
+    setEditingMat(m);
+    setMatForm({
+      title: m.title,
+      description: m.description || '',
+      subjectId: m.subjectId,
+      fileType: m.fileType,
+      fileUrl: m.storagePath ? '' : m.fileUrl,
+      sourceMode: m.storagePath ? 'file' : 'link',
+    });
+    setMatFile(null);
+    setMatError(null);
+    setMatProgress(null);
+    setMatUploading(false);
+    matSubmitLockRef.current = false;
+    setMatOpen(true);
+  };
+
+  const handleMaterialFileChange = (file: File | null) => {
+    setMatError(null);
+    if (!file) {
+      setMatFile(null);
+      return;
+    }
+    const validation = validateMaterialFile(file, MAX_MATERIAL_FILE_BYTES);
+    if (!validation.ok) {
+      setMatFile(null);
+      setMatError(validation.error || 'Invalid file.');
+      return;
+    }
+    setMatFile(file);
+    if (validation.detectedType) {
+      setMatForm((f) => ({ ...f, fileType: validation.detectedType!, sourceMode: 'file' }));
+    }
+  };
+
+  const handleCancelMaterialUpload = () => {
+    if (uploadTaskRef.current) {
+      uploadTaskRef.current.cancel();
+      uploadTaskRef.current = null;
+    }
+    setMatUploading(false);
+    setMatProgress(null);
+    matSubmitLockRef.current = false;
+    setMatError('Upload canceled before publishing.');
+  };
+
+  // Upload or edit course material (metadata saved to Firestore ONLY after upload succeeds)
+  const handleSaveMaterial = async (e: FormEvent) => {
     e.preventDefault();
+    if (matSubmitLockRef.current || matUploading) return;
+    setMatError(null);
+
+    if (!firebaseUser || !profile) {
+      setMatError('You must be signed in with a verified Staff account to publish materials.');
+      return;
+    }
+
     const sub = subjects.find((s) => s.id === matForm.subjectId);
-    if (!sub || !profile) return;
-    try {
-      let finalUrl = matForm.fileUrl.trim();
-      let fileName = '';
-      if (matFile) {
-        const ref = storageRef(storage, `materials/${uid}/${Date.now()}_${matFile.name}`);
-        await uploadBytes(ref, matFile);
-        finalUrl = await getDownloadURL(ref);
-        fileName = matFile.name;
-      }
-      if (!finalUrl.startsWith('https://') && !finalUrl.startsWith('http://')) {
-        toast.error('Please upload a file or provide a valid https:// link.');
+    if (!sub) {
+      setMatError('Please select one of your assigned subjects.');
+      return;
+    }
+
+    const cleanTitle = matForm.title.trim();
+    if (cleanTitle.length < 2 || cleanTitle.length > 160) {
+      setMatError('Material title must be between 2 and 160 characters.');
+      return;
+    }
+
+    // Duplicate prevention within the same subject
+    const duplicateTitle = materials.find(
+      (m) =>
+        m.id !== editingMat?.id &&
+        m.subjectId === sub.id &&
+        m.title.trim().toLowerCase() === cleanTitle.toLowerCase()
+    );
+    if (duplicateTitle) {
+      setMatError(`A material titled "${cleanTitle}" already exists for ${sub.code}. Please edit the existing entry or use a distinct title.`);
+      return;
+    }
+
+    const usingLink = matForm.sourceMode === 'link' || (!matFile && Boolean(matForm.fileUrl.trim()));
+    if (!editingMat && !matFile && !usingLink) {
+      setMatError('Select a file to upload or provide an HTTPS resource link.');
+      return;
+    }
+    if (usingLink && !editingMat && !isValidHttpsUrl(matForm.fileUrl)) {
+      setMatError('Resource link must be a valid https:// URL.');
+      return;
+    }
+    if (matForm.sourceMode === 'link' && matForm.fileUrl.trim() && !isValidHttpsUrl(matForm.fileUrl)) {
+      setMatError('Resource link must be a valid https:// URL.');
+      return;
+    }
+
+    if (matFile) {
+      const validation = validateMaterialFile(matFile, MAX_MATERIAL_FILE_BYTES);
+      if (!validation.ok) {
+        setMatError(validation.error || 'Selected file failed validation.');
         return;
       }
-      await addDoc(collection(db, 'studyMaterials'), {
-        title: matForm.title.trim(),
-        description: matForm.description.trim(),
-        fileType: matForm.fileType,
+      const duplicateFile = materials.find(
+        (m) =>
+          m.id !== editingMat?.id &&
+          m.subjectId === sub.id &&
+          m.fileName?.toLowerCase() === matFile.name.toLowerCase() &&
+          m.fileSizeBytes === matFile.size
+      );
+      if (duplicateFile) {
+        setMatError(`"${matFile.name}" (${formatFileSize(matFile.size)}) is already uploaded for ${sub.code}.`);
+        return;
+      }
+    }
+
+    if (usingLink && matForm.fileUrl.trim()) {
+      const trimmedLink = matForm.fileUrl.trim();
+      const duplicateUrl = materials.find(
+        (m) => m.id !== editingMat?.id && m.subjectId === sub.id && m.fileUrl === trimmedLink
+      );
+      if (duplicateUrl) {
+        setMatError(`This resource link is already published for ${sub.code}.`);
+        return;
+      }
+    }
+
+    matSubmitLockRef.current = true;
+    setMatUploading(true);
+    let uploadedStoragePath = '';
+    const previousStoragePath = editingMat?.storagePath || '';
+
+    try {
+      let finalUrl = editingMat?.fileUrl || '';
+      let fileName = editingMat?.fileName || '';
+      let fileSizeBytes = editingMat?.fileSizeBytes;
+      let mimeType = editingMat?.mimeType || '';
+      let fileType: StudyMaterial['fileType'] = matForm.fileType;
+
+      if (matFile) {
+        const validation = validateMaterialFile(matFile, MAX_MATERIAL_FILE_BYTES);
+        setMatProgress({ pct: 0, transferred: 0, total: matFile.size });
+        const handle = startMaterialUploadResumable({
+          file: matFile,
+          uid,
+          subjectId: sub.id,
+          contentType: validation.contentType || 'application/octet-stream',
+          onProgress: (pct, transferred, total) => {
+            setMatProgress({ pct, transferred, total });
+          },
+        });
+        uploadTaskRef.current = handle.task;
+        const uploaded = await handle.promise;
+        uploadTaskRef.current = null;
+        finalUrl = uploaded.downloadUrl;
+        uploadedStoragePath = uploaded.storagePath;
+        fileName = uploaded.fileName;
+        fileSizeBytes = uploaded.sizeBytes;
+        mimeType = uploaded.contentType;
+        if (validation.detectedType) fileType = validation.detectedType;
+      } else if (matForm.sourceMode === 'link' && matForm.fileUrl.trim()) {
+        finalUrl = matForm.fileUrl.trim();
+        fileName = '';
+        fileSizeBytes = undefined;
+        mimeType = '';
+        fileType = matForm.fileType === 'link' ? 'link' : matForm.fileType;
+      }
+
+      if (!isValidHttpsUrl(finalUrl)) {
+        throw new Error('Only valid https:// resource URLs can be published.');
+      }
+
+      const payload: Record<string, unknown> = {
+        title: cleanTitle,
+        description: matForm.description.trim().slice(0, 600),
+        fileType,
         fileUrl: finalUrl,
-        fileName,
+        fileName: fileName.slice(0, 200),
+        storagePath: uploadedStoragePath || (matForm.sourceMode === 'link' ? '' : previousStoragePath),
+        mimeType: mimeType.slice(0, 160),
+        status: 'published',
         subjectId: sub.id,
-        subjectName: sub.name,
+        subjectName: sub.name.slice(0, 140),
         courseId: sub.courseId,
         facultyId: uid,
-        facultyName: profile.displayName,
-        createdAt: serverTimestamp(),
-      });
-      toast.success('Material uploaded.');
-      setMatForm({ title: '', description: '', subjectId: '', fileType: 'pdf', fileUrl: '' });
-      setMatFile(null);
+        facultyName: profile.displayName.slice(0, 120),
+        updatedAt: serverTimestamp(),
+      };
+      if (fileSizeBytes && fileSizeBytes > 0) {
+        payload.fileSizeBytes = fileSizeBytes;
+      }
+
+      if (editingMat) {
+        await updateDoc(doc(db, 'studyMaterials', editingMat.id), payload);
+        // Clean up old Storage object only after Firestore update succeeds
+        if (previousStoragePath && (uploadedStoragePath || matForm.sourceMode === 'link')) {
+          void deleteMaterialStorageObject(previousStoragePath).catch(() => {});
+        }
+        await logAudit('UPDATE_MATERIAL', sub.code, cleanTitle);
+        toast.success('Course material updated.');
+      } else {
+        await addDoc(collection(db, 'studyMaterials'), {
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+        await logAudit('PUBLISH_MATERIAL', sub.code, cleanTitle);
+        toast.success('Course material published.');
+      }
+
       setMatOpen(false);
+      resetMaterialModal();
       await loadAll();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Unable to add material.');
+    } catch (err: unknown) {
+      uploadTaskRef.current = null;
+      // Roll back newly uploaded object if Firestore write failed after upload
+      if (uploadedStoragePath) {
+        void deleteMaterialStorageObject(uploadedStoragePath).catch(() => {});
+      }
+      const code = (err as { code?: string })?.code || '';
+      if (code.startsWith('storage/')) {
+        const diag = parseStorageError(err);
+        setMatError(diag.userMessage);
+        if (diag.isStorageUnavailable) {
+          setStorageProbe((prev) => ({
+            available: false,
+            httpStatus: diag.httpStatus,
+            bucket: prev?.bucket || '',
+            reason: diag.userMessage,
+          }));
+        }
+        toast.error(diag.userMessage);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to publish course material.';
+        setMatError(msg);
+        toast.error(msg);
+      }
+    } finally {
+      setMatUploading(false);
+      setMatProgress(null);
+      matSubmitLockRef.current = false;
+    }
+  };
+
+  const handleDeleteMaterial = async (m: StudyMaterial) => {
+    if (matDeletingId) return;
+    setMatDeletingId(m.id);
+    try {
+      await deleteDoc(doc(db, 'studyMaterials', m.id));
+      if (m.storagePath) {
+        await deleteMaterialStorageObject(m.storagePath);
+      }
+      await logAudit('DELETE_MATERIAL', m.subjectName || m.subjectId, m.title);
+      toast.success('Course material deleted.');
+      await loadAll();
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      const msg = code.startsWith('storage/')
+        ? parseStorageError(err).userMessage
+        : err instanceof Error
+          ? err.message
+          : 'Unable to delete material.';
+      toast.error(msg);
+    } finally {
+      setMatDeletingId(null);
     }
   };
 
@@ -719,30 +1023,129 @@ export function FacultyPortal() {
           </div>
         );
 
-      case 'materials':
+      case 'materials': {
+        const filteredMaterials = matSubjectFilter
+          ? materials.filter((m) => m.subjectId === matSubjectFilter)
+          : materials;
         return (
           <div className="space-y-6">
             <SectionHeader
               title="Course Materials"
-              subtitle="Upload PDF, Word, PowerPoint, images, videos, or share curated HTTPS links."
-              action={<Button size="sm" onClick={() => setMatOpen(true)}><Plus className="h-4 w-4" />Upload material</Button>}
+              subtitle="Upload PDF, Word, PowerPoint, TXT, spreadsheets, images, audio/video, or publish HTTPS links for assigned subjects."
+              action={
+                <div className="flex flex-wrap items-center gap-2">
+                  {subjects.length > 0 && (
+                    <Select
+                      value={matSubjectFilter}
+                      onChange={(e) => setMatSubjectFilter(e.target.value)}
+                      className="h-9 w-44 text-xs"
+                    >
+                      <option value="">All assigned subjects</option>
+                      {subjects.map((s) => (
+                        <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
+                      ))}
+                    </Select>
+                  )}
+                  <Button size="sm" onClick={openNewMaterialModal} disabled={subjects.length === 0}>
+                    <Plus className="h-4 w-4" />
+                    Publish material
+                  </Button>
+                </div>
+              }
             />
-            {materials.length === 0 ? (
-              <EmptyState title="No materials uploaded" description="Share lecture slides, notes, or videos with your students." />
+
+            {storageProbe && !storageProbe.available && (
+              <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="space-y-1">
+                  <p className="font-semibold">
+                    Firebase Storage bucket unavailable ({storageProbe.httpStatus ? `HTTP ${storageProbe.httpStatus}` : 'unprovisioned'})
+                  </p>
+                  <p className="leading-relaxed">
+                    {storageProbe.reason} You can publish <strong>HTTPS resource links</strong> (Google Drive, OneDrive, institutional repository, YouTube, etc.) right now. Direct file uploads require the Blaze plan and an initialized bucket in Firebase Console.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {subjects.length === 0 ? (
+              <EmptyState
+                title="No subjects assigned yet"
+                description="Ask your institution Administrator to assign subjects to your Staff account before publishing course materials."
+              />
+            ) : filteredMaterials.length === 0 ? (
+              <EmptyState
+                title="No materials published yet"
+                description="Share lecture notes, presentations, datasets, or verified HTTPS links with your students."
+                action={<Button size="sm" onClick={openNewMaterialModal}>Publish material</Button>}
+              />
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {materials.map((m) => (
-                  <Card key={m.id} className="p-5 flex flex-col justify-between">
+                {filteredMaterials.map((m) => (
+                  <Card key={m.id} className="p-5 flex flex-col justify-between gap-4">
                     <div>
-                      <p className="text-xs font-medium text-violet-600 dark:text-violet-400 uppercase">{m.fileType} · {m.subjectName}</p>
-                      <h3 className="mt-1.5 font-display text-sm font-semibold">{m.title}</h3>
-                      {m.description && <p className="mt-1 text-xs text-slate-500">{m.description}</p>}
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-violet-600 dark:text-violet-400 uppercase tracking-wide">
+                          {m.fileType} · {m.subjectName || 'Subject'}
+                        </p>
+                        {m.fileSizeBytes ? (
+                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {formatFileSize(m.fileSizeBytes)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <h3 className="mt-1.5 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {m.title}
+                      </h3>
+                      {m.description && (
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 line-clamp-3">
+                          {m.description}
+                        </p>
+                      )}
+                      <p className="mt-2 text-[11px] text-slate-400">
+                        {m.fileName ? `${m.fileName} · ` : 'HTTPS Link · '}
+                        {formatShortDate(m.updatedAt || m.createdAt)}
+                      </p>
                     </div>
-                    <div className="mt-4 flex items-center justify-between">
-                      <a href={safeUrl(m.fileUrl)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">
-                        Open resource <ExternalLink className="h-3 w-3" />
-                      </a>
-                      <button type="button" onClick={async () => { await deleteDoc(doc(db, 'studyMaterials', m.id)); await loadAll(); }} className="text-xs text-rose-600 hover:underline cursor-pointer">Delete</button>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                      <div className="flex items-center gap-3">
+                        <a
+                          href={buildDownloadUrl(m.fileUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                        >
+                          View <ExternalLink className="h-3 w-3" />
+                        </a>
+                        <a
+                          href={buildDownloadUrl(m.fileUrl)}
+                          download={m.fileName || undefined}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-indigo-600 dark:text-slate-300 dark:hover:text-indigo-400"
+                        >
+                          <Download className="h-3 w-3" /> Download
+                        </a>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openEditMaterialModal(m)}
+                          aria-label={`Edit ${m.title}`}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Pencil className="h-3 w-3" /> Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={matDeletingId === m.id}
+                          onClick={() => void handleDeleteMaterial(m)}
+                          aria-label={`Delete ${m.title}`}
+                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" /> {matDeletingId === m.id ? 'Removing...' : 'Delete'}
+                        </button>
+                      </div>
                     </div>
                   </Card>
                 ))}
@@ -750,6 +1153,7 @@ export function FacultyPortal() {
             )}
           </div>
         );
+      }
 
       case 'attendance':
         return (
@@ -1071,29 +1475,205 @@ export function FacultyPortal() {
     <DashboardShell roleTitle="Staff Dashboard" groups={navGroups} activeId={active} onSelect={setActive}>
       {renderContent()}
 
-      {/* Upload Material Modal */}
-      <Modal open={matOpen} onClose={() => setMatOpen(false)} title="Upload Course Material">
-        <form onSubmit={handleAddMaterial} className="space-y-4">
-          <Select value={matForm.subjectId} onChange={(e) => setMatForm((f) => ({ ...f, subjectId: e.target.value }))} required>
-            <option value="">Select subject</option>
-            {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} — {s.name}</option>)}
-          </Select>
-          <Input placeholder="Material title" value={matForm.title} onChange={(e) => setMatForm((f) => ({ ...f, title: e.target.value }))} required />
-          <Select value={matForm.fileType} onChange={(e) => setMatForm((f) => ({ ...f, fileType: e.target.value as StudyMaterial['fileType'] }))}>
-            <option value="pdf">PDF</option>
-            <option value="doc">Word Document</option>
-            <option value="ppt">PowerPoint</option>
-            <option value="image">Image</option>
-            <option value="video">Video</option>
-            <option value="link">External Link</option>
-          </Select>
-          <Textarea rows={2} placeholder="Brief description" value={matForm.description} onChange={(e) => setMatForm((f) => ({ ...f, description: e.target.value }))} />
+      {/* Upload / Edit Course Material Modal */}
+      <Modal
+        open={matOpen}
+        onClose={() => {
+          setMatOpen(false);
+          resetMaterialModal();
+        }}
+        title={editingMat ? 'Edit Course Material' : 'Publish Course Material'}
+        subtitle="Upload validated educational files (up to 25 MB) or publish an HTTPS resource link."
+      >
+        <form onSubmit={handleSaveMaterial} className="space-y-4">
+          {storageProbe && !storageProbe.available && matForm.sourceMode === 'file' && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+              <p className="font-medium">Direct file storage is currently unavailable.</p>
+              <p className="mt-0.5">
+                Bucket <span className="font-mono">{storageProbe.bucket || 'unconfigured'}</span> returned{' '}
+                {storageProbe.httpStatus ? `HTTP ${storageProbe.httpStatus}` : 'an unavailable status'}. Switch to <strong>HTTPS Resource Link</strong> below to publish immediately without enabling paid billing.
+              </p>
+            </div>
+          )}
+
+          {matError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+              {matError}
+            </div>
+          )}
+
           <div>
-            <Label>Upload file (optional — up to 25MB)</Label>
-            <Input type="file" accept=".pdf,.doc,.docx,.ppt,.pptx,.png,.jpg,.jpeg,.mp4" onChange={(e) => setMatFile(e.target.files?.[0] || null)} className="pt-2" />
+            <Label htmlFor="mat-subject">Assigned Subject</Label>
+            <Select
+              id="mat-subject"
+              value={matForm.subjectId}
+              onChange={(e) => setMatForm((f) => ({ ...f, subjectId: e.target.value }))}
+              disabled={matUploading}
+              required
+            >
+              <option value="">Select subject</option>
+              {subjects.map((s) => (
+                <option key={s.id} value={s.id}>{s.code} — {s.name}</option>
+              ))}
+            </Select>
           </div>
-          <Input placeholder="Or paste https:// resource link" value={matForm.fileUrl} onChange={(e) => setMatForm((f) => ({ ...f, fileUrl: e.target.value }))} />
-          <Button type="submit" className="w-full">Publish material</Button>
+
+          <div>
+            <Label htmlFor="mat-title">Material Title</Label>
+            <Input
+              id="mat-title"
+              placeholder="e.g., Unit 2 — Normalization Lecture Slides"
+              value={matForm.title}
+              onChange={(e) => setMatForm((f) => ({ ...f, title: e.target.value }))}
+              disabled={matUploading}
+              maxLength={160}
+              required
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <Label htmlFor="mat-type">Format</Label>
+              <Select
+                id="mat-type"
+                value={matForm.fileType}
+                onChange={(e) => setMatForm((f) => ({ ...f, fileType: e.target.value as StudyMaterial['fileType'] }))}
+                disabled={matUploading}
+              >
+                <option value="pdf">PDF Document</option>
+                <option value="doc">Word / RTF Document</option>
+                <option value="ppt">PowerPoint Presentation</option>
+                <option value="txt">Text / Markdown Notes</option>
+                <option value="spreadsheet">Spreadsheet / CSV</option>
+                <option value="image">Image</option>
+                <option value="video">Video</option>
+                <option value="audio">Audio</option>
+                <option value="archive">ZIP Archive</option>
+                <option value="link">HTTPS External Link</option>
+              </Select>
+            </div>
+            <div>
+              <Label>Source</Label>
+              <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-200 p-0.5 dark:border-slate-700">
+                <button
+                  type="button"
+                  disabled={matUploading}
+                  onClick={() => {
+                    setMatForm((f) => ({ ...f, sourceMode: 'file' }));
+                    setMatError(null);
+                  }}
+                  className={`rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    matForm.sourceMode === 'file'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  File Upload
+                </button>
+                <button
+                  type="button"
+                  disabled={matUploading}
+                  onClick={() => {
+                    setMatForm((f) => ({ ...f, sourceMode: 'link', fileType: f.fileType === 'pdf' ? 'link' : f.fileType }));
+                    setMatFile(null);
+                    setMatError(null);
+                  }}
+                  className={`rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    matForm.sourceMode === 'link'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  HTTPS Link
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <Label htmlFor="mat-desc">Description</Label>
+            <Textarea
+              id="mat-desc"
+              rows={2}
+              placeholder="Brief summary or study instructions..."
+              value={matForm.description}
+              onChange={(e) => setMatForm((f) => ({ ...f, description: e.target.value }))}
+              disabled={matUploading}
+              maxLength={600}
+            />
+          </div>
+
+          {matForm.sourceMode === 'file' ? (
+            <div>
+              <Label htmlFor="mat-file">
+                {editingMat?.storagePath
+                  ? `Replace file (current: ${editingMat.fileName || 'uploaded file'} — max 25 MB)`
+                  : 'Select file (PDF, DOCX, PPTX, TXT, XLSX, CSV, images, audio/video, ZIP — max 25 MB)'}
+              </Label>
+              <Input
+                id="mat-file"
+                type="file"
+                accept={MATERIAL_ACCEPT_ATTRIBUTE}
+                disabled={matUploading}
+                onChange={(e) => handleMaterialFileChange(e.target.files?.[0] || null)}
+                className="pt-2"
+              />
+              {matFile && (
+                <p className="mt-1.5 text-xs text-emerald-700 dark:text-emerald-400">
+                  Ready to upload: <strong>{matFile.name}</strong> ({formatFileSize(matFile.size)})
+                </p>
+              )}
+            </div>
+          ) : (
+            <div>
+              <Label htmlFor="mat-url">HTTPS Resource Link</Label>
+              <Input
+                id="mat-url"
+                type="url"
+                placeholder="https://drive.google.com/... or https://..."
+                value={matForm.fileUrl}
+                onChange={(e) => setMatForm((f) => ({ ...f, fileUrl: e.target.value }))}
+                disabled={matUploading}
+                required={matForm.sourceMode === 'link' && !editingMat}
+              />
+            </div>
+          )}
+
+          {matUploading && matProgress && (
+            <div className="space-y-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 p-3 dark:border-indigo-900/60 dark:bg-indigo-950/30">
+              <div className="flex items-center justify-between text-xs font-medium text-indigo-800 dark:text-indigo-200">
+                <span className="inline-flex items-center gap-1.5">
+                  <Upload className="h-3.5 w-3.5" /> Uploading... {matProgress.pct}%
+                </span>
+                <span className="font-mono tabular-nums">
+                  {formatFileSize(matProgress.transferred)} / {formatFileSize(matProgress.total)}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-200/70 dark:bg-indigo-900">
+                <div
+                  className="h-full rounded-full bg-indigo-600 transition-all duration-150"
+                  style={{ width: `${matProgress.pct}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelMaterialUpload}
+                className="text-[11px] font-medium text-rose-600 hover:underline cursor-pointer"
+              >
+                Cancel upload
+              </button>
+            </div>
+          )}
+
+          <Button type="submit" className="w-full" disabled={matUploading}>
+            {matUploading
+              ? matProgress
+                ? `Uploading (${matProgress.pct}%)...`
+                : 'Publishing...'
+              : editingMat
+                ? 'Save changes'
+                : 'Publish material'}
+          </Button>
         </form>
       </Modal>
 
