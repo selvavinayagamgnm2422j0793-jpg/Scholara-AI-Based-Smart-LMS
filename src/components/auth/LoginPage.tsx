@@ -116,6 +116,17 @@ export function LoginPage({ onNavigate }: { onNavigate: (path: string) => void }
       } else {
         toast.error('Your email is not verified yet. Please click the link sent to your inbox.');
       }
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/too-many-requests') {
+        toast.error('Too many verification checks. Please wait a moment and try again.');
+      } else if (code === 'auth/network-request-failed') {
+        toast.error('Network error while checking verification status. Please check your connection.');
+      } else if (code === 'auth/user-token-expired') {
+        toast.error('Your session expired. Please sign in again to continue.');
+      } else {
+        toast.error(err instanceof Error ? err.message : 'Unable to check verification status right now.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -150,11 +161,24 @@ export function LoginPage({ onNavigate }: { onNavigate: (path: string) => void }
                 variant="outline"
                 disabled={submitting}
                 onClick={async () => {
+                  setSubmitting(true);
                   try {
+                    const alreadyVerified = await checkEmailVerified();
+                    if (alreadyVerified) {
+                      toast.success('Your email is already verified. Redirecting to your dashboard.');
+                      return;
+                    }
                     await resendVerificationEmail();
                     toast.success('Verification email resent.');
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : 'Unable to resend email.');
+                  } catch (err: unknown) {
+                    const code = (err as { code?: string })?.code || '';
+                    if (code === 'auth/too-many-requests') {
+                      toast.error('Please wait a minute before requesting another verification email.');
+                    } else {
+                      toast.error(err instanceof Error ? err.message : 'Unable to resend email.');
+                    }
+                  } finally {
+                    setSubmitting(false);
                   }
                 }}
               >

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, useCallback, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useState, useCallback, useRef, type ReactNode } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -10,7 +10,6 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   signOut,
-  reload,
   type User,
 } from 'firebase/auth';
 import {
@@ -55,6 +54,7 @@ export interface StudentRegistrationInput {
 
 interface AuthContextValue {
   firebaseUser: User | null;
+  emailVerified: boolean;
   profile: UserProfile | null;
   status: AuthGateStatus;
   errorMessage: string | null;
@@ -74,18 +74,42 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [status, setStatus] = useState<AuthGateStatus>('loading');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const verificationCheckInFlightRef = useRef<Promise<boolean> | null>(null);
+  const lastAutoCheckAtRef = useRef<number>(0);
 
-  const resolveProfile = useCallback(async (user: User) => {
+  const resolveProfile = useCallback(async (user: User, options?: { skipReload?: boolean }) => {
     setErrorMessage(null);
-    const email = (user.email || '').trim();
+    let activeUser: User = user;
+    const wasVerified = user.emailVerified;
+
+    // Reload from Firebase Auth servers when cached state says unverified so returning users unlock immediately
+    if (!options?.skipReload && !activeUser.emailVerified) {
+      try {
+        await activeUser.reload();
+        if (auth.currentUser && auth.currentUser.uid === activeUser.uid) {
+          activeUser = auth.currentUser;
+        }
+        if (activeUser.emailVerified && !wasVerified) {
+          await activeUser.getIdToken(true);
+        }
+      } catch {
+        // Keep verification enforced if Firebase reload fails (e.g., offline)
+      }
+    }
+
+    setFirebaseUser(activeUser);
+    setEmailVerified(activeUser.emailVerified);
+
+    const email = (activeUser.email || '').trim();
     const emailLower = email.toLowerCase();
-    const isBootAdmin = emailLower === BOOTSTRAPPED_ADMIN_EMAIL && user.emailVerified;
+    const isBootAdmin = emailLower === BOOTSTRAPPED_ADMIN_EMAIL && activeUser.emailVerified;
 
     try {
-      const userRef = doc(db, 'users', user.uid);
+      const userRef = doc(db, 'users', activeUser.uid);
       const snap = await getDoc(userRef);
 
       if (snap.exists()) {
@@ -96,7 +120,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           return;
         }
         // Require email verification for students and non-bootstrapped accounts
-        if (!user.emailVerified && !isBootAdmin) {
+        if (!activeUser.emailVerified && !isBootAdmin) {
           setProfile(data);
           setStatus('needs_verification');
           return;
@@ -109,9 +133,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // First-time sign-in: bootstrapped admin auto-provision
       if (isBootAdmin) {
         const newAdmin: UserProfile = {
-          uid: user.uid,
+          uid: activeUser.uid,
           email,
-          displayName: user.displayName || 'Institution Administrator',
+          displayName: activeUser.displayName || 'Institution Administrator',
           role: 'admin',
           status: 'active',
           preferredLanguage: 'en',
@@ -127,7 +151,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
 
       // Check if Admin pre-authorized this verified email (Staff / Faculty / Student)
-      if (!user.emailVerified) {
+      if (!activeUser.emailVerified) {
         setProfile(null);
         setStatus('needs_verification');
         return;
@@ -150,9 +174,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         const newProfile: Record<string, unknown> = {
-          uid: user.uid,
+          uid: activeUser.uid,
           email,
-          displayName: String(preAuth.displayName || user.displayName || email.split('@')[0]),
+          displayName: String(preAuth.displayName || activeUser.displayName || email.split('@')[0]),
           role: assignedRole,
           status: 'active',
           preferredLanguage: 'en',
@@ -181,7 +205,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStatus('needs_student_profile');
     } catch (err) {
       try {
-        handleFirestoreError(err, OperationType.GET, `users/${user.uid}`);
+        handleFirestoreError(err, OperationType.GET, `users/${activeUser.uid}`);
       } catch (wrapped) {
         setErrorMessage(
           wrapped instanceof Error
@@ -194,8 +218,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const unsub = onAuthStateChanged(auth, async (user) => {
+      if (cancelled) return;
       setFirebaseUser(user);
+      setEmailVerified(Boolean(user?.emailVerified));
       if (!user) {
         setProfile(null);
         setStatus('unauthenticated');
@@ -204,7 +231,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStatus('loading');
       await resolveProfile(user);
     });
-    return unsub;
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [resolveProfile]);
 
   const applyPersistence = async (rememberMe: boolean) => {
@@ -251,6 +281,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     await setDoc(doc(db, 'users', user.uid), studentProfile);
     await sendEmailVerification(user);
+    setFirebaseUser(user);
+    setEmailVerified(false);
     setProfile(studentProfile as unknown as UserProfile);
     setStatus('needs_verification');
   };
@@ -283,24 +315,103 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
 
     await setDoc(doc(db, 'users', user.uid), studentProfile);
+    let activeUser = user;
+    if (!activeUser.emailVerified) {
+      try {
+        await activeUser.reload();
+        if (auth.currentUser && auth.currentUser.uid === activeUser.uid) {
+          activeUser = auth.currentUser;
+        }
+        if (activeUser.emailVerified) {
+          await activeUser.getIdToken(true);
+        }
+      } catch {
+        // Keep verification gate active if reload fails
+      }
+    }
+    setFirebaseUser(activeUser);
+    setEmailVerified(activeUser.emailVerified);
     setProfile(studentProfile as unknown as UserProfile);
-    setStatus(user.emailVerified ? 'authorized' : 'needs_verification');
+    setStatus(activeUser.emailVerified ? 'authorized' : 'needs_verification');
   };
 
   const resendVerificationEmail = async () => {
-    if (!auth.currentUser) throw new Error('No active session.');
-    await sendEmailVerification(auth.currentUser);
+    const user = auth.currentUser;
+    if (!user) throw new Error('No active session.');
+    await user.reload();
+    const refreshed = auth.currentUser;
+    if (!refreshed) throw new Error('No active session.');
+    if (refreshed.emailVerified) {
+      await refreshed.getIdToken(true);
+      setFirebaseUser(refreshed);
+      setEmailVerified(true);
+      await resolveProfile(refreshed, { skipReload: true });
+      return;
+    }
+    await sendEmailVerification(refreshed);
   };
 
-  const checkEmailVerified = async (): Promise<boolean> => {
-    if (!auth.currentUser) return false;
-    await reload(auth.currentUser);
-    if (auth.currentUser.emailVerified) {
-      await resolveProfile(auth.currentUser);
-      return true;
+  const checkEmailVerified = useCallback(async (): Promise<boolean> => {
+    const current = auth.currentUser;
+    if (!current) {
+      setEmailVerified(false);
+      return false;
     }
-    return false;
-  };
+    if (verificationCheckInFlightRef.current) {
+      return verificationCheckInFlightRef.current;
+    }
+
+    const checkPromise = (async () => {
+      await current.reload();
+      const refreshedUser = auth.currentUser;
+      if (!refreshedUser) {
+        setEmailVerified(false);
+        return false;
+      }
+
+      if (refreshedUser.emailVerified) {
+        // Refresh the ID token so Firestore Security Rules and backend APIs see email_verified: true
+        await refreshedUser.getIdToken(true);
+        setFirebaseUser(refreshedUser);
+        setEmailVerified(true);
+        await resolveProfile(refreshedUser, { skipReload: true });
+        return true;
+      }
+
+      setFirebaseUser(refreshedUser);
+      setEmailVerified(false);
+      return false;
+    })();
+
+    verificationCheckInFlightRef.current = checkPromise;
+    try {
+      return await checkPromise;
+    } finally {
+      verificationCheckInFlightRef.current = null;
+    }
+  }, [resolveProfile]);
+
+  // Automatically re-check verification status when the student returns to this tab
+  useEffect(() => {
+    if (status !== 'needs_verification') return;
+
+    const handleReturnToTab = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastAutoCheckAtRef.current < 3000) return;
+      lastAutoCheckAtRef.current = now;
+      void checkEmailVerified().catch(() => {
+        // Non-blocking auto-check; explicit button click reports any error
+      });
+    };
+
+    window.addEventListener('focus', handleReturnToTab);
+    document.addEventListener('visibilitychange', handleReturnToTab);
+    return () => {
+      window.removeEventListener('focus', handleReturnToTab);
+      document.removeEventListener('visibilitychange', handleReturnToTab);
+    };
+  }, [status, checkEmailVerified]);
 
   const resetPassword = async (email: string) => {
     setErrorMessage(null);
@@ -309,6 +420,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     await signOut(auth);
+    setEmailVerified(false);
     setProfile(null);
     setStatus('unauthenticated');
   };
@@ -340,6 +452,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     <AuthContext.Provider
       value={{
         firebaseUser,
+        emailVerified,
         profile,
         status,
         errorMessage,
