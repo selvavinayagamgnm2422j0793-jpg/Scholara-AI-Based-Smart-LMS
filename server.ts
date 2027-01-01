@@ -5,6 +5,14 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 import { GoogleGenAI } from '@google/genai';
+import {
+  handleBucketHealth,
+  handleDeleteObject,
+  handleSignedDownload,
+  handleSignedUpload,
+  handleStorageStatus,
+  handleVerifyObject,
+} from './api/_lib/storageHandlers';
 
 dotenv.config();
 
@@ -207,6 +215,42 @@ app.use((_req, res, next) => {
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, aiConfigured: Boolean(process.env.GEMINI_API_KEY) });
+});
+
+app.get('/api/storage/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = handleStorageStatus();
+  res.status(result.status).json(result.body);
+});
+
+app.post('/api/storage/signed-upload', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await handleSignedUpload(req.headers.authorization, req.body);
+  res.status(result.status).json(result.body);
+});
+
+app.post('/api/storage/signed-download', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await handleSignedDownload(req.headers.authorization, req.body);
+  res.status(result.status).json(result.body);
+});
+
+app.post('/api/storage/verify-object', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await handleVerifyObject(req.headers.authorization, req.body);
+  res.status(result.status).json(result.body);
+});
+
+app.post('/api/storage/health', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await handleBucketHealth(req.headers.authorization);
+  res.status(result.status).json(result.body);
+});
+
+app.post('/api/storage/delete', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await handleDeleteObject(req.headers.authorization, req.body);
+  res.status(result.status).json(result.body);
 });
 
 app.post('/api/ai/assistant', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {

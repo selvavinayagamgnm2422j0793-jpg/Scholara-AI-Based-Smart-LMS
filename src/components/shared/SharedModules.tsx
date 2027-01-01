@@ -10,9 +10,18 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { Send } from 'lucide-react';
+import { Send, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { db } from '../../lib/firebase';
+import {
+  PROFILE_IMAGE_ACCEPT,
+  SUPABASE_BUCKETS,
+  deleteSupabaseObject,
+  requestSignedDownloadUrl,
+  startSupabaseDirectUpload,
+  validateProfileImageFile,
+  type SupabaseBucketName,
+} from '../../lib/supabaseStorage';
 import { useAuth } from '../../context/AuthContext';
 import { Button, Card, Input, Label, Select, Textarea, SectionHeader, EmptyState, StatusText } from '../ui/Primitives';
 import { formatShortDate } from '../../lib/utils';
@@ -25,6 +34,8 @@ export function ProfileSettingsView() {
   const [bio, setBio] = useState(profile?.bio || '');
   const [preferredLanguage, setPreferredLanguage] = useState<LanguageCode>(profile?.preferredLanguage || 'en');
   const [saving, setSaving] = useState(false);
+  const [photoUrl, setPhotoUrl] = useState('');
+  const [photoUploading, setPhotoUploading] = useState(false);
 
   useEffect(() => {
     setDisplayName(profile?.displayName || '');
@@ -32,6 +43,67 @@ export function ProfileSettingsView() {
     setBio(profile?.bio || '');
     setPreferredLanguage(profile?.preferredLanguage || 'en');
   }, [profile]);
+
+  useEffect(() => {
+    let activeFlag = true;
+    if (profile?.photoBucket && profile?.photoPath) {
+      void requestSignedDownloadUrl({
+        bucket: profile.photoBucket as SupabaseBucketName,
+        objectPath: profile.photoPath,
+      })
+        .then((url) => {
+          if (activeFlag) setPhotoUrl(url);
+        })
+        .catch(() => {
+          if (activeFlag) setPhotoUrl('');
+        });
+    } else {
+      setPhotoUrl('');
+    }
+    return () => {
+      activeFlag = false;
+    };
+  }, [profile?.photoBucket, profile?.photoPath]);
+
+  const handlePhotoUpload = async (file: File | null) => {
+    if (!file || !firebaseUser) return;
+    const validation = validateProfileImageFile(file);
+    if (!validation.ok) {
+      toast.error(validation.error || 'Invalid image file.');
+      return;
+    }
+    setPhotoUploading(true);
+    const prevBucket = profile?.photoBucket as SupabaseBucketName | undefined;
+    const prevPath = profile?.photoPath;
+    let uploadedBucket: SupabaseBucketName | undefined;
+    let uploadedPath: string | undefined;
+    try {
+      const uploaded = await startSupabaseDirectUpload({
+        bucket: SUPABASE_BUCKETS.profileImages,
+        file,
+        contentType: validation.contentType || file.type,
+      }).promise;
+      uploadedBucket = uploaded.bucket;
+      uploadedPath = uploaded.objectPath;
+      await updateDoc(doc(db, 'users', firebaseUser.uid), {
+        photoBucket: uploaded.bucket,
+        photoPath: uploaded.objectPath,
+        updatedAt: serverTimestamp(),
+      });
+      if (prevBucket && prevPath && prevPath !== uploaded.objectPath) {
+        void deleteSupabaseObject(prevBucket, prevPath).catch(() => {});
+      }
+      await refreshProfile();
+      toast.success('Profile photo updated.');
+    } catch (err: unknown) {
+      if (uploadedBucket && uploadedPath) {
+        void deleteSupabaseObject(uploadedBucket, uploadedPath).catch(() => {});
+      }
+      toast.error(err instanceof Error ? err.message : 'Unable to upload profile photo.');
+    } finally {
+      setPhotoUploading(false);
+    }
+  };
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -62,6 +134,36 @@ export function ProfileSettingsView() {
       />
       <Card className="max-w-2xl p-6">
         <form onSubmit={handleSave} className="space-y-4">
+          <div className="flex items-center gap-4 pb-2 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-full border border-slate-200 bg-slate-100 text-sm font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              {photoUrl ? (
+                <img src={photoUrl} alt={profile?.displayName || 'Profile'} className="h-full w-full object-cover" />
+              ) : (
+                (profile?.displayName || 'U').slice(0, 2).toUpperCase()
+              )}
+            </div>
+            <div>
+              <Label htmlFor="prof-photo" className="mb-1">Profile photo (optional — PNG, JPG, WEBP, GIF, max 5 MB)</Label>
+              <label
+                htmlFor="prof-photo"
+                className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {photoUploading ? 'Uploading...' : 'Upload photo'}
+                <input
+                  id="prof-photo"
+                  type="file"
+                  accept={PROFILE_IMAGE_ACCEPT}
+                  disabled={photoUploading}
+                  className="sr-only"
+                  onChange={(e) => {
+                    void handlePhotoUpload(e.target.files?.[0] || null);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+          </div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <Label htmlFor="prof-name">Full name</Label>

@@ -20,6 +20,8 @@ export interface UserProfile {
   semester?: string;
   bio?: string;
   preferredLanguage?: LanguageCode;
+  photoBucket?: string;
+  photoPath?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -139,19 +141,26 @@ export interface AttendanceRecord {
 
 export interface StudyMaterial {
   id: string;
+  materialId?: string;
   title: string;
   description?: string;
   fileType: 'pdf' | 'doc' | 'ppt' | 'txt' | 'spreadsheet' | 'image' | 'video' | 'audio' | 'archive' | 'link';
   fileUrl: string;
   fileName?: string;
+  storageProvider?: 'supabase' | 'firebase' | 'external_link';
+  storageBucket?: string;
+  bucketName?: string;
   storagePath?: string;
   fileSizeBytes?: number;
+  fileSize?: number;
   mimeType?: string;
   status?: 'published' | 'draft';
+  published?: boolean;
   subjectId: string;
   subjectName?: string;
   courseId?: string;
   facultyId: string;
+  staffId?: string;
   facultyName?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -184,6 +193,11 @@ export interface Submission {
   content?: string;
   fileUrl?: string;
   fileName?: string;
+  storageProvider?: 'supabase' | 'firebase' | 'external_link';
+  storageBucket?: string;
+  storagePath?: string;
+  fileSizeBytes?: number;
+  mimeType?: string;
   isLate?: boolean;
   status: 'submitted' | 'graded';
   marks?: number;
@@ -344,6 +358,11 @@ export interface Certificate {
   issuedBy?: string;
   verificationCode: string;
   issueDate?: string;
+  storageProvider?: 'supabase' | 'firebase' | 'external_link';
+  storageBucket?: string;
+  storagePath?: string;
+  fileUrl?: string;
+  fileName?: string;
   createdAt?: unknown;
 }
 

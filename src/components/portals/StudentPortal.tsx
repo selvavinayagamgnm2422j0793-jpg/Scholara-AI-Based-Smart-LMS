@@ -10,7 +10,6 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   Award,
@@ -42,15 +41,19 @@ import {
   Tooltip,
 } from 'recharts';
 import { toast } from 'sonner';
-import { db, storage } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import {
+  MATERIAL_ACCEPT_ATTRIBUTE,
   MAX_SUBMISSION_FILE_BYTES,
-  buildDownloadUrl,
+  SUPABASE_BUCKETS,
+  canPreviewMaterialInline,
   formatFileSize,
-  parseStorageError,
-  sanitizeStorageFileName,
-  validateMaterialFile,
-} from '../../lib/storageUpload';
+  openMaterialResource,
+  parseSupabaseRef,
+  requestSignedDownloadUrl,
+  startSupabaseDirectUpload,
+  validateEducationalFile,
+} from '../../lib/supabaseStorage';
 import { useAuth } from '../../context/AuthContext';
 import { DashboardShell, type NavGroup } from '../layout/DashboardShell';
 import {
@@ -153,7 +156,13 @@ export function StudentPortal() {
   const [subContent, setSubContent] = useState('');
   const [subFile, setSubFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [subProgress, setSubProgress] = useState<number | null>(null);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   const [matSubjectFilter, setMatSubjectFilter] = useState('');
+  const [previewMat, setPreviewMat] = useState<StudyMaterial | null>(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState('');
 
   // Exam runner state
   const [activeExam, setActiveExam] = useState<Examination | null>(null);
@@ -238,9 +247,10 @@ export function StudentPortal() {
         ? mat.filter(
             (m) =>
               (!m.status || m.status === 'published') &&
+              m.published !== false &&
               (enrolledSubjectIds.has(m.subjectId) || (m.courseId ? enrolledCourseIds.has(m.courseId) : false))
           )
-        : mat.filter((m) => !m.status || m.status === 'published')
+        : []
     );
     setAttendance(att);
     setAssignments(enrolledCourseIds.size ? asg.filter((a) => !a.courseId || enrolledCourseIds.has(a.courseId)) : asg);
@@ -288,28 +298,87 @@ export function StudentPortal() {
   const submittedIds = new Set(submissions.map((s) => s.assignmentId));
   const pendingAssignments = assignments.filter((a) => !submittedIds.has(a.id));
 
+  const handleOpenResource = async (key: string, params: Parameters<typeof openMaterialResource>[0]) => {
+    setOpeningId(key);
+    try {
+      await openMaterialResource(params);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Unable to open file.');
+    } finally {
+      setOpeningId(null);
+    }
+  };
+
+  const handlePreviewMaterial = async (m: StudyMaterial) => {
+    setPreviewMat(m);
+    setPreviewUrl('');
+    setPreviewError('');
+    setPreviewLoading(true);
+    try {
+      const ref = parseSupabaseRef(m.fileUrl);
+      const bucket = m.bucketName || m.storageBucket || ref?.bucket || '';
+      const objectPath = m.storagePath || ref?.objectPath || '';
+      let url = '';
+      if (bucket && objectPath && !objectPath.startsWith('materials/')) {
+        url = await requestSignedDownloadUrl({
+          bucket,
+          objectPath,
+          disposition: 'inline',
+        });
+      } else if (m.fileUrl && m.fileUrl.startsWith('https://')) {
+        url = m.fileUrl;
+      } else {
+        throw new Error('This resource does not have a valid storage path or HTTPS link.');
+      }
+      setPreviewUrl(url);
+    } catch (err: unknown) {
+      setPreviewError(err instanceof Error ? err.message : 'Unable to load preview.');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   const handleAssignmentSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!submitAsg || !profile) return;
     setSubmitting(true);
+    setSubProgress(null);
     try {
       let fileUrl = '';
       let fileName = '';
+      let storageProvider: Submission['storageProvider'] | undefined;
+      let storageBucket = '';
+      let storagePath = '';
+      let fileSizeBytes: number | undefined;
+      let mimeType = '';
+
       if (subFile) {
-        const validation = validateMaterialFile(subFile, MAX_SUBMISSION_FILE_BYTES);
+        const validation = validateEducationalFile(subFile, MAX_SUBMISSION_FILE_BYTES);
         if (!validation.ok) {
           toast.error(validation.error || 'Invalid attachment.');
           setSubmitting(false);
           return;
         }
-        const safeName = sanitizeStorageFileName(subFile.name);
-        const ref = storageRef(storage, `submissions/${uid}/${submitAsg.id}/${Date.now()}_${safeName}`);
-        await uploadBytes(ref, subFile, { contentType: validation.contentType });
-        fileUrl = await getDownloadURL(ref);
-        fileName = subFile.name.slice(0, 200);
+        setSubProgress(0);
+        const handle = startSupabaseDirectUpload({
+          bucket: SUPABASE_BUCKETS.submissions,
+          file: subFile,
+          contentType: validation.contentType || 'application/octet-stream',
+          assignmentId: submitAsg.id,
+          onProgress: (pct) => setSubProgress(pct),
+        });
+        const uploaded = await handle.promise;
+        fileUrl = uploaded.permanentUrl;
+        fileName = uploaded.fileName;
+        storageProvider = 'supabase';
+        storageBucket = uploaded.bucket;
+        storagePath = uploaded.objectPath;
+        fileSizeBytes = uploaded.sizeBytes;
+        mimeType = uploaded.contentType;
       }
+
       const isLate = submitAsg.dueDate ? new Date().toISOString().slice(0, 10) > submitAsg.dueDate : false;
-      await addDoc(collection(db, 'submissions'), {
+      const payload: Record<string, unknown> = {
         assignmentId: submitAsg.id,
         assignmentTitle: submitAsg.title,
         subjectId: submitAsg.subjectId,
@@ -324,21 +393,27 @@ export function StudentPortal() {
         maxMarks: submitAsg.maxMarks,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (storageProvider && storageBucket && storagePath) {
+        payload.storageProvider = storageProvider;
+        payload.storageBucket = storageBucket;
+        payload.storagePath = storagePath;
+        payload.mimeType = mimeType;
+        if (fileSizeBytes && fileSizeBytes > 0) payload.fileSizeBytes = fileSizeBytes;
+      }
+
+      await addDoc(collection(db, 'submissions'), payload);
       toast.success('Assignment submitted.');
       setSubmitAsg(null);
       setSubContent('');
       setSubFile(null);
+      setSubProgress(null);
       await loadAll();
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code.startsWith('storage/')) {
-        toast.error(parseStorageError(err).userMessage);
-      } else {
-        toast.error(err instanceof Error ? err.message : 'Unable to submit assignment.');
-      }
+      toast.error(err instanceof Error ? err.message : 'Unable to submit assignment.');
     } finally {
       setSubmitting(false);
+      setSubProgress(null);
     }
   };
 
@@ -533,53 +608,79 @@ export function StudentPortal() {
               <EmptyState title="No materials published yet" description="Resources published by your Staff for enrolled subjects will appear here." />
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {filteredMaterials.map((m) => (
-                  <Card key={m.id} className="p-5 flex flex-col justify-between gap-4">
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-[11px] font-semibold text-violet-600 dark:text-violet-400 uppercase tracking-wide">
-                          {m.fileType} · {m.subjectName || 'Subject'}
+                {filteredMaterials.map((m) => {
+                  const sizeVal = m.fileSize ?? m.fileSizeBytes;
+                  const canInline = canPreviewMaterialInline(m);
+                  return (
+                    <Card key={m.id} className="p-5 flex flex-col justify-between gap-4">
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[11px] font-semibold text-violet-600 dark:text-violet-400 uppercase tracking-wide">
+                            {m.fileType} · {m.subjectName || 'Subject'}
+                          </p>
+                          {sizeVal ? (
+                            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                              {formatFileSize(sizeVal)}
+                            </span>
+                          ) : null}
+                        </div>
+                        <h3 className="mt-1.5 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {m.title}
+                        </h3>
+                        {m.description && (
+                          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                            {m.description}
+                          </p>
+                        )}
+                        <p className="mt-2 text-[11px] text-slate-400 truncate">
+                          {m.fileName ? `${m.fileName} · ` : 'HTTPS Link · '}
+                          {m.facultyName ? `${m.facultyName} · ` : ''}
+                          {formatShortDate(m.updatedAt || m.createdAt)}
                         </p>
-                        {m.fileSizeBytes ? (
-                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                            {formatFileSize(m.fileSizeBytes)}
-                          </span>
-                        ) : null}
                       </div>
-                      <h3 className="mt-1.5 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {m.title}
-                      </h3>
-                      {m.description && (
-                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                          {m.description}
-                        </p>
-                      )}
-                      <p className="mt-2 text-[11px] text-slate-400">
-                        {m.facultyName ? `${m.facultyName} · ` : ''}
-                        {formatShortDate(m.updatedAt || m.createdAt)}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-4 border-t border-slate-100 pt-3 dark:border-slate-800">
-                      <a
-                        href={buildDownloadUrl(m.fileUrl)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                      >
-                        View <ExternalLink className="h-3.5 w-3.5" />
-                      </a>
-                      <a
-                        href={buildDownloadUrl(m.fileUrl)}
-                        download={m.fileName || undefined}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-indigo-600 dark:text-slate-300 dark:hover:text-indigo-400"
-                      >
-                        <Download className="h-3.5 w-3.5" /> Download
-                      </a>
-                    </div>
-                  </Card>
-                ))}
+                      <div className="flex items-center gap-4 border-t border-slate-100 pt-3 dark:border-slate-800">
+                        <button
+                          type="button"
+                          disabled={openingId === `${m.id}:view`}
+                          onClick={() => {
+                            if (canInline) {
+                              void handlePreviewMaterial(m);
+                            } else {
+                              void handleOpenResource(`${m.id}:view`, {
+                                fileUrl: m.fileUrl,
+                                storageBucket: m.storageBucket,
+                                bucketName: m.bucketName,
+                                storagePath: m.storagePath,
+                                fileName: m.fileName || m.title,
+                                mode: 'view',
+                              });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400 cursor-pointer"
+                        >
+                          {openingId === `${m.id}:view` ? 'Opening...' : canInline ? 'Preview' : 'View'} <ExternalLink className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={openingId === `${m.id}:download`}
+                          onClick={() =>
+                            void handleOpenResource(`${m.id}:download`, {
+                              fileUrl: m.fileUrl,
+                              storageBucket: m.storageBucket,
+                              bucketName: m.bucketName,
+                              storagePath: m.storagePath,
+                              fileName: m.fileName || m.title,
+                              mode: 'download',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-indigo-600 disabled:opacity-50 dark:text-slate-300 dark:hover:text-indigo-400 cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5" /> {openingId === `${m.id}:download` ? 'Preparing...' : 'Download'}
+                        </button>
+                      </div>
+                    </Card>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -829,9 +930,29 @@ export function StudentPortal() {
                       <h3 className="mt-1 font-display text-lg font-bold">{c.title}</h3>
                       <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Awarded to {c.studentName}</p>
                       <p className="mt-2 font-mono text-[11px] text-slate-500">{c.verificationCode} · {c.issueDate || formatShortDate(c.createdAt)}</p>
-                      <Button variant="outline" size="sm" className="mt-4 no-print" onClick={printReportPdf}>
-                        <Printer className="h-3.5 w-3.5" /> Download / Print
-                      </Button>
+                      <div className="mt-4 flex flex-wrap items-center gap-2 no-print">
+                        <Button variant="outline" size="sm" onClick={printReportPdf}>
+                          <Printer className="h-3.5 w-3.5" /> Download / Print
+                        </Button>
+                        {c.storagePath && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={openingId === `cert:${c.id}`}
+                            onClick={() =>
+                              void handleOpenResource(`cert:${c.id}`, {
+                                fileUrl: c.fileUrl,
+                                storageBucket: c.storageBucket || SUPABASE_BUCKETS.certificates,
+                                storagePath: c.storagePath,
+                                fileName: c.fileName || `${c.title}.pdf`,
+                                mode: 'download',
+                              })
+                            }
+                          >
+                            <Download className="h-3.5 w-3.5" /> {openingId === `cert:${c.id}` ? 'Preparing...' : 'Download File'}
+                          </Button>
+                        )}
+                      </div>
                     </div>
                     <div className="shrink-0 rounded-xl border border-slate-200 bg-white p-2">
                       <QRCodeSVG value={`scholara-cert:${c.verificationCode}`} size={76} />
@@ -863,11 +984,33 @@ export function StudentPortal() {
             <Textarea rows={5} value={subContent} onChange={(e) => setSubContent(e.target.value)} placeholder="Type your solution or notes..." required />
           </div>
           <div>
-            <Label>Attach file (optional — up to 15MB)</Label>
-            <Input type="file" onChange={(e) => setSubFile(e.target.files?.[0] || null)} className="pt-2" />
+            <Label>Attach file (optional — up to 15 MB)</Label>
+            <Input
+              type="file"
+              accept={MATERIAL_ACCEPT_ATTRIBUTE}
+              disabled={submitting}
+              onChange={(e) => setSubFile(e.target.files?.[0] || null)}
+              className="pt-2"
+            />
+            {subFile && (
+              <p className="mt-1 text-xs text-emerald-700 dark:text-emerald-400">
+                Selected: <strong>{subFile.name}</strong> ({formatFileSize(subFile.size)})
+              </p>
+            )}
           </div>
+          {submitting && subProgress !== null && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs text-slate-600 dark:text-slate-300">
+                <span>Uploading directly to private storage...</span>
+                <span className="font-mono tabular-nums">{subProgress}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${subProgress}%` }} />
+              </div>
+            </div>
+          )}
           <Button type="submit" className="w-full" disabled={submitting}>
-            {submitting ? 'Submitting...' : 'Submit assignment'}
+            {submitting ? (subProgress !== null ? `Uploading (${subProgress}%)...` : 'Submitting...') : 'Submit assignment'}
           </Button>
         </form>
       </Modal>
@@ -916,6 +1059,95 @@ export function StudentPortal() {
             ))}
             <div className="flex justify-end gap-3 pt-2">
               <Button onClick={() => void submitActiveExam()}>Submit examination</Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+      {/* Course Material Preview Modal */}
+      <Modal
+        open={previewMat !== null}
+        onClose={() => {
+          setPreviewMat(null);
+          setPreviewUrl('');
+          setPreviewError('');
+        }}
+        title={previewMat?.title || 'Document Preview'}
+        subtitle={
+          previewMat
+            ? `${previewMat.subjectName || 'Subject'} · ${previewMat.fileName || previewMat.fileType.toUpperCase()}${
+                previewMat.fileSize ?? previewMat.fileSizeBytes
+                  ? ` · ${formatFileSize(previewMat.fileSize ?? previewMat.fileSizeBytes)}`
+                  : ''
+              }`
+            : ''
+        }
+        maxWidth="max-w-4xl"
+      >
+        {previewMat && (
+          <div className="space-y-4">
+            {previewLoading ? (
+              <div className="flex h-64 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900/60">
+                Verifying enrollment and generating short-lived preview link...
+              </div>
+            ) : previewError ? (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                {previewError}
+              </div>
+            ) : previewUrl ? (
+              <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
+                {previewMat.fileType === 'image' || (previewMat.mimeType || '').startsWith('image/') ? (
+                  <img
+                    src={previewUrl}
+                    alt={previewMat.title}
+                    className="mx-auto max-h-[65vh] w-auto object-contain"
+                  />
+                ) : previewMat.fileType === 'video' || (previewMat.mimeType || '').startsWith('video/') ? (
+                  <video src={previewUrl} controls className="max-h-[65vh] w-full bg-black" />
+                ) : previewMat.fileType === 'audio' || (previewMat.mimeType || '').startsWith('audio/') ? (
+                  <div className="p-8">
+                    <audio src={previewUrl} controls className="w-full" />
+                  </div>
+                ) : (
+                  <iframe
+                    src={previewUrl}
+                    title={previewMat.title}
+                    className="h-[65vh] w-full bg-white"
+                  />
+                )}
+              </div>
+            ) : null}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <p className="text-xs text-slate-500">
+                Published {formatShortDate(previewMat.updatedAt || previewMat.createdAt)}
+                {previewMat.facultyName ? ` by ${previewMat.facultyName}` : ''} · Link expires in 5 minutes
+              </p>
+              <div className="flex items-center gap-2">
+                {previewUrl && (
+                  <a
+                    href={safeUrl(previewUrl)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Open in new tab <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+                <Button
+                  size="sm"
+                  onClick={() =>
+                    void handleOpenResource(`${previewMat.id}:modal-dl`, {
+                      fileUrl: previewMat.fileUrl,
+                      storageBucket: previewMat.storageBucket,
+                      bucketName: previewMat.bucketName,
+                      storagePath: previewMat.storagePath,
+                      fileName: previewMat.fileName || previewMat.title,
+                      mode: 'download',
+                    })
+                  }
+                >
+                  <Download className="h-3.5 w-3.5" /> Download
+                </Button>
+              </div>
             </div>
           </div>
         )}

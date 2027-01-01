@@ -9,10 +9,10 @@ import {
   limit,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
 } from 'firebase/firestore';
-import type { UploadTask } from 'firebase/storage';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertTriangle,
@@ -56,16 +56,19 @@ import { callAiEndpoint } from '../../lib/api';
 import {
   MATERIAL_ACCEPT_ATTRIBUTE,
   MAX_MATERIAL_FILE_BYTES,
-  buildDownloadUrl,
-  deleteMaterialStorageObject,
+  SUPABASE_BUCKETS,
+  checkSupabaseStorageStatus,
+  deleteSupabaseObject,
   formatFileSize,
+  isSupabaseStoredUrl,
   isValidHttpsUrl,
-  parseStorageError,
-  probeStorageAvailability,
-  startMaterialUploadResumable,
-  validateMaterialFile,
-  type StorageProbeResult,
-} from '../../lib/storageUpload';
+  openMaterialResource,
+  startSupabaseDirectUpload,
+  validateEducationalFile,
+  type DirectUploadHandle,
+  type StorageStatusInfo,
+  type SupabaseBucketName,
+} from '../../lib/supabaseStorage';
 import { useAuth } from '../../context/AuthContext';
 import { DashboardShell, type NavGroup } from '../layout/DashboardShell';
 import {
@@ -173,9 +176,10 @@ export function FacultyPortal() {
   const [matProgress, setMatProgress] = useState<{ pct: number; transferred: number; total: number } | null>(null);
   const [matError, setMatError] = useState<string | null>(null);
   const [matDeletingId, setMatDeletingId] = useState<string | null>(null);
+  const [matOpeningId, setMatOpeningId] = useState<string | null>(null);
   const [matSubjectFilter, setMatSubjectFilter] = useState('');
-  const [storageProbe, setStorageProbe] = useState<StorageProbeResult | null>(null);
-  const uploadTaskRef = useRef<UploadTask | null>(null);
+  const [storageStatus, setStorageStatus] = useState<StorageStatusInfo | null>(null);
+  const uploadTaskRef = useRef<DirectUploadHandle | null>(null);
   const matSubmitLockRef = useRef(false);
 
   const [qrOpen, setQrOpen] = useState(false);
@@ -296,8 +300,8 @@ export function FacultyPortal() {
 
   useEffect(() => {
     let activeFlag = true;
-    void probeStorageAvailability().then((result) => {
-      if (activeFlag) setStorageProbe(result);
+    void checkSupabaseStorageStatus().then((result) => {
+      if (activeFlag) setStorageStatus(result);
     });
     return () => {
       activeFlag = false;
@@ -341,9 +345,9 @@ export function FacultyPortal() {
       title: '',
       description: '',
       subjectId: subjects[0]?.id || '',
-      fileType: storageProbe?.available === false ? 'link' : 'pdf',
+      fileType: storageStatus?.configured === false ? 'link' : 'pdf',
       fileUrl: '',
-      sourceMode: storageProbe?.available === false ? 'link' : 'file',
+      sourceMode: storageStatus?.configured === false ? 'link' : 'file',
     });
     setMatFile(null);
     setMatError(null);
@@ -358,14 +362,15 @@ export function FacultyPortal() {
   };
 
   const openEditMaterialModal = (m: StudyMaterial) => {
+    const isStoredFile = Boolean(m.storagePath || isSupabaseStoredUrl(m.fileUrl));
     setEditingMat(m);
     setMatForm({
       title: m.title,
       description: m.description || '',
       subjectId: m.subjectId,
       fileType: m.fileType,
-      fileUrl: m.storagePath ? '' : m.fileUrl,
-      sourceMode: m.storagePath ? 'file' : 'link',
+      fileUrl: isStoredFile ? '' : m.fileUrl,
+      sourceMode: isStoredFile ? 'file' : 'link',
     });
     setMatFile(null);
     setMatError(null);
@@ -381,7 +386,7 @@ export function FacultyPortal() {
       setMatFile(null);
       return;
     }
-    const validation = validateMaterialFile(file, MAX_MATERIAL_FILE_BYTES);
+    const validation = validateEducationalFile(file, MAX_MATERIAL_FILE_BYTES);
     if (!validation.ok) {
       setMatFile(null);
       setMatError(validation.error || 'Invalid file.');
@@ -454,7 +459,7 @@ export function FacultyPortal() {
     }
 
     if (matFile) {
-      const validation = validateMaterialFile(matFile, MAX_MATERIAL_FILE_BYTES);
+      const validation = validateEducationalFile(matFile, MAX_MATERIAL_FILE_BYTES);
       if (!validation.ok) {
         setMatError(validation.error || 'Selected file failed validation.');
         return;
@@ -486,7 +491,11 @@ export function FacultyPortal() {
     matSubmitLockRef.current = true;
     setMatUploading(true);
     let uploadedStoragePath = '';
+    let uploadedBucket: SupabaseBucketName | '' = '';
     const previousStoragePath = editingMat?.storagePath || '';
+    const previousStorageProvider = editingMat?.storageProvider || (previousStoragePath.startsWith('materials/') ? 'firebase' : '');
+    const previousStorageBucket = (editingMat?.storageBucket ||
+      (previousStorageProvider === 'supabase' ? SUPABASE_BUCKETS.materials : '')) as SupabaseBucketName | '';
 
     try {
       let finalUrl = editingMat?.fileUrl || '';
@@ -496,22 +505,23 @@ export function FacultyPortal() {
       let fileType: StudyMaterial['fileType'] = matForm.fileType;
 
       if (matFile) {
-        const validation = validateMaterialFile(matFile, MAX_MATERIAL_FILE_BYTES);
+        const validation = validateEducationalFile(matFile, MAX_MATERIAL_FILE_BYTES);
         setMatProgress({ pct: 0, transferred: 0, total: matFile.size });
-        const handle = startMaterialUploadResumable({
+        const handle = startSupabaseDirectUpload({
+          bucket: SUPABASE_BUCKETS.materials,
           file: matFile,
-          uid,
           subjectId: sub.id,
           contentType: validation.contentType || 'application/octet-stream',
           onProgress: (pct, transferred, total) => {
             setMatProgress({ pct, transferred, total });
           },
         });
-        uploadTaskRef.current = handle.task;
+        uploadTaskRef.current = handle;
         const uploaded = await handle.promise;
         uploadTaskRef.current = null;
-        finalUrl = uploaded.downloadUrl;
-        uploadedStoragePath = uploaded.storagePath;
+        finalUrl = uploaded.permanentUrl;
+        uploadedStoragePath = uploaded.objectPath;
+        uploadedBucket = uploaded.bucket;
         fileName = uploaded.fileName;
         fileSizeBytes = uploaded.sizeBytes;
         mimeType = uploaded.contentType;
@@ -524,45 +534,67 @@ export function FacultyPortal() {
         fileType = matForm.fileType === 'link' ? 'link' : matForm.fileType;
       }
 
-      if (!isValidHttpsUrl(finalUrl)) {
-        throw new Error('Only valid https:// resource URLs can be published.');
+      if (!isSupabaseStoredUrl(finalUrl) && !isValidHttpsUrl(finalUrl)) {
+        throw new Error('Only private Supabase Storage paths or valid https:// resource URLs can be published.');
       }
 
+      const nextStorageProvider = uploadedStoragePath
+        ? 'supabase'
+        : matForm.sourceMode === 'link'
+          ? 'external_link'
+          : previousStorageProvider || (isSupabaseStoredUrl(finalUrl) ? 'supabase' : 'external_link');
+      const nextStorageBucket = uploadedBucket || (matForm.sourceMode === 'link' ? '' : previousStorageBucket);
+      const nextStoragePath = uploadedStoragePath || (matForm.sourceMode === 'link' ? '' : previousStoragePath);
+
       const payload: Record<string, unknown> = {
+        materialId: editingMat?.materialId || editingMat?.id || '',
         title: cleanTitle,
         description: matForm.description.trim().slice(0, 600),
         fileType,
         fileUrl: finalUrl,
         fileName: fileName.slice(0, 200),
-        storagePath: uploadedStoragePath || (matForm.sourceMode === 'link' ? '' : previousStoragePath),
+        storageProvider: nextStorageProvider,
+        storageBucket: nextStorageBucket,
+        bucketName: nextStorageBucket,
+        storagePath: nextStoragePath,
         mimeType: mimeType.slice(0, 160),
         status: 'published',
+        published: true,
         subjectId: sub.id,
         subjectName: sub.name.slice(0, 140),
         courseId: sub.courseId,
         facultyId: uid,
+        staffId: uid,
         facultyName: profile.displayName.slice(0, 120),
         updatedAt: serverTimestamp(),
       };
       if (fileSizeBytes && fileSizeBytes > 0) {
         payload.fileSizeBytes = fileSizeBytes;
+        payload.fileSize = fileSizeBytes;
       }
 
       if (editingMat) {
         await updateDoc(doc(db, 'studyMaterials', editingMat.id), payload);
-        // Clean up old Storage object only after Firestore update succeeds
-        if (previousStoragePath && (uploadedStoragePath || matForm.sourceMode === 'link')) {
-          void deleteMaterialStorageObject(previousStoragePath).catch(() => {});
+        // Clean up old Supabase Storage object only after Firestore update succeeds
+        if (
+          previousStorageProvider === 'supabase' &&
+          previousStorageBucket &&
+          previousStoragePath &&
+          (uploadedStoragePath || matForm.sourceMode === 'link')
+        ) {
+          void deleteSupabaseObject(previousStorageBucket, previousStoragePath).catch(() => {});
         }
         await logAudit('UPDATE_MATERIAL', sub.code, cleanTitle);
         toast.success('Course material updated.');
       } else {
-        await addDoc(collection(db, 'studyMaterials'), {
+        const newRef = doc(collection(db, 'studyMaterials'));
+        await setDoc(newRef, {
           ...payload,
+          materialId: newRef.id,
           createdAt: serverTimestamp(),
         });
         await logAudit('PUBLISH_MATERIAL', sub.code, cleanTitle);
-        toast.success('Course material published.');
+        toast.success('Course material verified and published.');
       }
 
       setMatOpen(false);
@@ -571,31 +603,34 @@ export function FacultyPortal() {
     } catch (err: unknown) {
       uploadTaskRef.current = null;
       // Roll back newly uploaded object if Firestore write failed after upload
-      if (uploadedStoragePath) {
-        void deleteMaterialStorageObject(uploadedStoragePath).catch(() => {});
+      if (uploadedBucket && uploadedStoragePath) {
+        void deleteSupabaseObject(uploadedBucket, uploadedStoragePath).catch(() => {});
       }
-      const code = (err as { code?: string })?.code || '';
-      if (code.startsWith('storage/')) {
-        const diag = parseStorageError(err);
-        setMatError(diag.userMessage);
-        if (diag.isStorageUnavailable) {
-          setStorageProbe((prev) => ({
-            available: false,
-            httpStatus: diag.httpStatus,
-            bucket: prev?.bucket || '',
-            reason: diag.userMessage,
-          }));
-        }
-        toast.error(diag.userMessage);
-      } else {
-        const msg = err instanceof Error ? err.message : 'Unable to publish course material.';
-        setMatError(msg);
-        toast.error(msg);
-      }
+      const msg = err instanceof Error ? err.message : 'Unable to publish course material.';
+      setMatError(msg);
+      toast.error(msg);
     } finally {
       setMatUploading(false);
       setMatProgress(null);
       matSubmitLockRef.current = false;
+    }
+  };
+
+  const handleOpenMaterial = async (m: StudyMaterial, mode: 'view' | 'download') => {
+    setMatOpeningId(`${m.id}:${mode}`);
+    try {
+      await openMaterialResource({
+        fileUrl: m.fileUrl,
+        storageBucket: m.storageBucket,
+        bucketName: m.bucketName,
+        storagePath: m.storagePath,
+        fileName: m.fileName || m.title,
+        mode,
+      });
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : 'Unable to open course material.');
+    } finally {
+      setMatOpeningId(null);
     }
   };
 
@@ -604,19 +639,23 @@ export function FacultyPortal() {
     setMatDeletingId(m.id);
     try {
       await deleteDoc(doc(db, 'studyMaterials', m.id));
-      if (m.storagePath) {
-        await deleteMaterialStorageObject(m.storagePath);
+      if (
+        (m.storageProvider === 'supabase' || isSupabaseStoredUrl(m.fileUrl)) &&
+        m.storagePath &&
+        !m.storagePath.startsWith('materials/')
+      ) {
+        await deleteSupabaseObject(
+          m.bucketName || m.storageBucket || SUPABASE_BUCKETS.materials,
+          m.storagePath
+        ).catch(() => {
+          toast.warning('Material removed from catalog; storage object could not be cleaned up automatically.');
+        });
       }
       await logAudit('DELETE_MATERIAL', m.subjectName || m.subjectId, m.title);
       toast.success('Course material deleted.');
       await loadAll();
     } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      const msg = code.startsWith('storage/')
-        ? parseStorageError(err).userMessage
-        : err instanceof Error
-          ? err.message
-          : 'Unable to delete material.';
+      const msg = err instanceof Error ? err.message : 'Unable to delete material.';
       toast.error(msg);
     } finally {
       setMatDeletingId(null);
@@ -1054,15 +1093,21 @@ export function FacultyPortal() {
               }
             />
 
-            {storageProbe && !storageProbe.available && (
+            {storageStatus && !storageStatus.configured && (
               <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div className="space-y-1">
                   <p className="font-semibold">
-                    Firebase Storage bucket unavailable ({storageProbe.httpStatus ? `HTTP ${storageProbe.httpStatus}` : 'unprovisioned'})
+                    Supabase Storage configuration pending
                   </p>
                   <p className="leading-relaxed">
-                    {storageProbe.reason} You can publish <strong>HTTPS resource links</strong> (Google Drive, OneDrive, institutional repository, YouTube, etc.) right now. Direct file uploads require the Blaze plan and an initialized bucket in Firebase Console.
+                    {storageStatus.missing.length > 0 && (
+                      <>Missing environment variables: <span className="font-mono">{storageStatus.missing.join(', ')}</span>. </>
+                    )}
+                    {storageStatus.invalidBuckets && storageStatus.invalidBuckets.length > 0 && (
+                      <>Invalid bucket names: <span className="font-mono">{storageStatus.invalidBuckets.join(', ')}</span>. </>
+                    )}
+                    Set them in AI Studio Secrets and Vercel Environment Variables to enable direct private uploads (up to 25 MB). You can publish <strong>HTTPS resource links</strong> right now.
                   </p>
                 </div>
               </div>
@@ -1109,23 +1154,22 @@ export function FacultyPortal() {
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
                       <div className="flex items-center gap-3">
-                        <a
-                          href={buildDownloadUrl(m.fileUrl)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                        <button
+                          type="button"
+                          disabled={matOpeningId === `${m.id}:view`}
+                          onClick={() => void handleOpenMaterial(m, 'view')}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400 cursor-pointer"
                         >
-                          View <ExternalLink className="h-3 w-3" />
-                        </a>
-                        <a
-                          href={buildDownloadUrl(m.fileUrl)}
-                          download={m.fileName || undefined}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-indigo-600 dark:text-slate-300 dark:hover:text-indigo-400"
+                          {matOpeningId === `${m.id}:view` ? 'Opening...' : 'View'} <ExternalLink className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={matOpeningId === `${m.id}:download`}
+                          onClick={() => void handleOpenMaterial(m, 'download')}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-indigo-600 disabled:opacity-50 dark:text-slate-300 dark:hover:text-indigo-400 cursor-pointer"
                         >
-                          <Download className="h-3 w-3" /> Download
-                        </a>
+                          <Download className="h-3 w-3" /> {matOpeningId === `${m.id}:download` ? 'Preparing...' : 'Download'}
+                        </button>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
@@ -1486,12 +1530,11 @@ export function FacultyPortal() {
         subtitle="Upload validated educational files (up to 25 MB) or publish an HTTPS resource link."
       >
         <form onSubmit={handleSaveMaterial} className="space-y-4">
-          {storageProbe && !storageProbe.available && matForm.sourceMode === 'file' && (
+          {storageStatus && !storageStatus.configured && matForm.sourceMode === 'file' && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
-              <p className="font-medium">Direct file storage is currently unavailable.</p>
+              <p className="font-medium">Supabase Storage is not configured yet.</p>
               <p className="mt-0.5">
-                Bucket <span className="font-mono">{storageProbe.bucket || 'unconfigured'}</span> returned{' '}
-                {storageProbe.httpStatus ? `HTTP ${storageProbe.httpStatus}` : 'an unavailable status'}. Switch to <strong>HTTPS Resource Link</strong> below to publish immediately without enabling paid billing.
+                Missing: <span className="font-mono">{storageStatus.missing.join(', ')}</span>. Switch to <strong>HTTPS Link</strong> below to publish immediately.
               </p>
             </div>
           )}
@@ -1712,9 +1755,23 @@ export function FacultyPortal() {
               <p className="text-xs font-medium text-slate-500 mb-1">Student submission ({formatShortDate(evalSub.createdAt)})</p>
               <p className="whitespace-pre-wrap text-slate-800 dark:text-slate-200">{evalSub.content || 'See attached file.'}</p>
               {evalSub.fileUrl && (
-                <a href={safeUrl(evalSub.fileUrl)} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline">
-                  Open attachment <ExternalLink className="h-3 w-3" />
-                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void openMaterialResource({
+                      fileUrl: evalSub.fileUrl,
+                      storageBucket: evalSub.storageBucket || SUPABASE_BUCKETS.submissions,
+                      storagePath: evalSub.storagePath,
+                      fileName: evalSub.fileName || 'submission',
+                      mode: 'view',
+                    }).catch((err: unknown) => {
+                      toast.error(err instanceof Error ? err.message : 'Unable to open submission attachment.');
+                    });
+                  }}
+                  className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline cursor-pointer"
+                >
+                  Open attachment{evalSub.fileName ? ` (${evalSub.fileName})` : ''} <ExternalLink className="h-3 w-3" />
+                </button>
               )}
             </div>
             <div className="flex items-center justify-between">

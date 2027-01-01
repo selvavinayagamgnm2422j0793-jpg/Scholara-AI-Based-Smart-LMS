@@ -97,6 +97,7 @@ service cloud.firestore {
           'departmentId', 'departmentName', 'courseName', 'academicYear',
           'collegeName', 'designation', 'assignedSubjects',
           'identifier', 'phone', 'semester', 'bio', 'preferredLanguage',
+          'photoBucket', 'photoPath',
           'createdAt', 'updatedAt'
         ])
         && isStr(data.uid, 1, 128)
@@ -116,6 +117,8 @@ service cloud.firestore {
         && isOptStr(data, 'semester', 64)
         && isOptStr(data, 'bio', 500)
         && (!( 'preferredLanguage' in data ) || data.preferredLanguage in ['en', 'ta'])
+        && isOptStr(data, 'photoBucket', 64)
+        && isOptStr(data, 'photoPath', 500)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -250,25 +253,33 @@ service cloud.firestore {
     function isValidMaterial(data) {
       return data.keys().hasAll(['title', 'fileType', 'fileUrl', 'subjectId', 'facultyId', 'createdAt'])
         && data.keys().hasOnly([
-          'title', 'description', 'fileType', 'fileUrl', 'fileName',
-          'storagePath', 'fileSizeBytes', 'mimeType', 'status',
-          'subjectId', 'subjectName', 'courseId', 'facultyId', 'facultyName',
+          'materialId', 'title', 'description', 'fileType', 'fileUrl', 'fileName',
+          'storageProvider', 'storageBucket', 'bucketName', 'storagePath',
+          'fileSizeBytes', 'fileSize', 'mimeType', 'status', 'published',
+          'subjectId', 'subjectName', 'courseId', 'facultyId', 'staffId', 'facultyName',
           'createdAt', 'updatedAt'
         ])
+        && isOptStr(data, 'materialId', 128)
         && isStr(data.title, 2, 160)
         && isOptStr(data, 'description', 600)
         && data.fileType in ['pdf', 'doc', 'ppt', 'txt', 'spreadsheet', 'image', 'video', 'audio', 'archive', 'link']
         && isStr(data.fileUrl, 8, 1200)
-        && data.fileUrl.matches('^https://.*')
+        && data.fileUrl.matches('^(https|supabase)://.*')
         && isOptStr(data, 'fileName', 200)
+        && (!( 'storageProvider' in data ) || data.storageProvider in ['supabase', 'firebase', 'external_link'])
+        && isOptStr(data, 'storageBucket', 64)
+        && isOptStr(data, 'bucketName', 64)
         && isOptStr(data, 'storagePath', 500)
         && isOptNum(data, 'fileSizeBytes', 1, 26214400)
+        && isOptNum(data, 'fileSize', 1, 26214400)
         && isOptStr(data, 'mimeType', 160)
         && (!( 'status' in data ) || data.status in ['published', 'draft'])
+        && isOptBool(data, 'published')
         && isStr(data.subjectId, 1, 128)
         && isOptStr(data, 'subjectName', 140)
         && isOptStr(data, 'courseId', 128)
         && isStr(data.facultyId, 1, 128)
+        && isOptStr(data, 'staffId', 128)
         && isOptStr(data, 'facultyName', 120)
         && data.createdAt is timestamp
         && (!( 'updatedAt' in data ) || data.updatedAt is timestamp);
@@ -295,8 +306,10 @@ service cloud.firestore {
       return data.keys().hasAll(['assignmentId', 'studentId', 'facultyId', 'status', 'createdAt'])
         && data.keys().hasOnly([
           'assignmentId', 'assignmentTitle', 'subjectId', 'studentId', 'studentName',
-          'facultyId', 'content', 'fileUrl', 'fileName', 'isLate', 'status',
-          'marks', 'maxMarks', 'feedback', 'aiDraftFeedback', 'createdAt', 'updatedAt'
+          'facultyId', 'content', 'fileUrl', 'fileName',
+          'storageProvider', 'storageBucket', 'storagePath', 'fileSizeBytes', 'mimeType',
+          'isLate', 'status', 'marks', 'maxMarks', 'feedback', 'aiDraftFeedback',
+          'createdAt', 'updatedAt'
         ])
         && isStr(data.assignmentId, 1, 128)
         && isOptStr(data, 'assignmentTitle', 160)
@@ -305,8 +318,13 @@ service cloud.firestore {
         && isOptStr(data, 'studentName', 120)
         && isStr(data.facultyId, 1, 128)
         && isOptStr(data, 'content', 4000)
-        && isOptStr(data, 'fileUrl', 1000)
+        && isOptStr(data, 'fileUrl', 1200)
         && isOptStr(data, 'fileName', 200)
+        && (!( 'storageProvider' in data ) || data.storageProvider in ['supabase', 'firebase', 'external_link'])
+        && isOptStr(data, 'storageBucket', 64)
+        && isOptStr(data, 'storagePath', 500)
+        && isOptNum(data, 'fileSizeBytes', 1, 15728640)
+        && isOptStr(data, 'mimeType', 160)
         && isOptBool(data, 'isLate')
         && data.status in ['submitted', 'graded']
         && isOptNum(data, 'marks', 0, 1000)
@@ -473,7 +491,12 @@ service cloud.firestore {
 
     function isValidCertificate(data) {
       return data.keys().hasAll(['studentId', 'studentName', 'title', 'verificationCode', 'createdAt'])
-        && data.keys().hasOnly(['studentId', 'studentName', 'courseName', 'title', 'issuedBy', 'verificationCode', 'issueDate', 'createdAt'])
+        && data.keys().hasOnly([
+          'studentId', 'studentName', 'courseName', 'title', 'issuedBy',
+          'verificationCode', 'issueDate',
+          'storageProvider', 'storageBucket', 'storagePath', 'fileUrl', 'fileName',
+          'createdAt'
+        ])
         && isStr(data.studentId, 1, 128)
         && isStr(data.studentName, 1, 120)
         && isOptStr(data, 'courseName', 140)
@@ -481,6 +504,11 @@ service cloud.firestore {
         && isOptStr(data, 'issuedBy', 120)
         && isStr(data.verificationCode, 4, 64)
         && isOptStr(data, 'issueDate', 32)
+        && (!( 'storageProvider' in data ) || data.storageProvider in ['supabase', 'firebase', 'external_link'])
+        && isOptStr(data, 'storageBucket', 64)
+        && isOptStr(data, 'storagePath', 500)
+        && isOptStr(data, 'fileUrl', 1200)
+        && isOptStr(data, 'fileName', 200)
         && data.createdAt is timestamp;
     }
 
@@ -568,7 +596,7 @@ service cloud.firestore {
           && incoming().role == existing().role
           && incoming().status == existing().status
           && incoming().createdAt == existing().createdAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'bio', 'preferredLanguage', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'bio', 'preferredLanguage', 'photoBucket', 'photoPath', 'updatedAt'])
         )
       );
       allow delete: if isValidId(userId) && isAdmin();
@@ -698,7 +726,7 @@ service cloud.firestore {
       allow update: if isValidId(submissionId) && isValidSubmission(incoming()) && incoming().createdAt == existing().createdAt && (
         isAdmin()
         || (isStaff() && existing().facultyId == request.auth.uid && incoming().studentId == existing().studentId && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'marks', 'maxMarks', 'feedback', 'aiDraftFeedback', 'updatedAt']))
-        || (isStudent() && existing().studentId == request.auth.uid && existing().status == 'submitted' && incoming().status == 'submitted' && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'fileUrl', 'fileName', 'updatedAt']))
+        || (isStudent() && existing().studentId == request.auth.uid && existing().status == 'submitted' && incoming().status == 'submitted' && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'fileUrl', 'fileName', 'storageProvider', 'storageBucket', 'storagePath', 'fileSizeBytes', 'mimeType', 'updatedAt']))
       );
       allow delete: if isValidId(submissionId) && isAdmin();
     }
